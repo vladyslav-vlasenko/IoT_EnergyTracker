@@ -36,8 +36,31 @@ static void rtrim(string& s) {
         s.pop_back();
 }
 
+optional<string> current_ssid() {
+
+#if defined(_WIN32)
+    string out = run_cmd("netsh wlan show interfaces");
+    istringstream iss(out);
+    string line;
+    // match "SSID : something" but NOT "BSSID : ..."
+    regex re(R"(^\s*SSID\s*:\s*(.+?)\s*$)");
+    while (getline(iss, line)) {
+        if (line.find("BSSID") != string::npos) continue;
+        smatch m;
+        if (regex_match(line, m, re)) return m[1].str();
+    }
+    return nullopt;
+#endif
+
+}
 
 int main() {
-
+  auto ssid = current_ssid();
+  if (ssid){
+        cout << "Connected to: " << *ssid << '\n';
+  }
+  else {
+        cout << "Not connected to Wi-Fi\n";
+  }
     return 0;
 }
