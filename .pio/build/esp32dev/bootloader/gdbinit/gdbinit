@@ -1,0 +1,2 @@
+source D:/BP_Sensor/.pio/build/esp32dev/bootloader/gdbinit/symbols
+source D:/BP_Sensor/.pio/build/esp32dev/bootloader/gdbinit/connect
