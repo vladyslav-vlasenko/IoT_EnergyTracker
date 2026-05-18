@@ -1,0 +1,6 @@
+name_fetcher.exe
+System_Setup.c
+System_Setup.h
+main.c
+eim/
+.vscode/
