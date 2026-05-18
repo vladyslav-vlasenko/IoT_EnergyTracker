@@ -103,6 +103,7 @@ int main() {
 
     while (true) {
         cout << "\n--- Menu ---\n";
+        cout << "\nCurrent IP: " << ip << "\n\n";
         cout << "1. Scan networks\n";
         cout << "2. Connect to network\n";
         cout << "3. Change IP\n";
