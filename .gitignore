@@ -1,6 +1,11 @@
+fake_esp.py
+
 name_fetcher.exe
+esp_tool.exe
+
+main.c
 System_Setup.c
 System_Setup.h
-main.c
+
 eim/
 .vscode/

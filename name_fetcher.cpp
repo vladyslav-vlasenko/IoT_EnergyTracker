@@ -45,7 +45,7 @@ optional<string> current_ssid() {
     // match "SSID : something" but NOT "BSSID : ..."
     regex re(R"(^\s*SSID\s*:\s*(.+?)\s*$)");
     while (getline(iss, line)) {
-        if (line.find("BSSID") != string::npos) continue;
+        // if (line.find("BSSID") != string::npos) continue; // not needed due to regex
         smatch m;
         if (regex_match(line, m, re)) return m[1].str();
     }
