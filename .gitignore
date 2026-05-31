@@ -1,5 +1,19 @@
+<<<<<<< HEAD
 .pio
 .vscode/.browse.c_cpp.db*
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+=======
+fake_esp.py
+
+name_fetcher.exe
+esp_tool.exe
+
+main.c
+System_Setup.c
+System_Setup.h
+
+eim/
+.vscode/
+>>>>>>> 7e6c10540047ec8e29598ed334b3103a488a6ba0
