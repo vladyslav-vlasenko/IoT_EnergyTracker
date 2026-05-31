@@ -947,9 +947,9 @@ void logs_put_in_respect_to_code(ContextManager* context, char* code)
         ESP_LOGI("SMART LOG", "Websocket logs session closed");
 
     if(strcmp(code, "l01/") == 0)
-        ESP_LOGI("SMART LOG", "LED is ON");
+        ESP_LOGI("SMART LOG", "LED is ON, size now: %d", strlen(context->logs_handle->logs_vars->logs));
     if(strcmp(code, "l02/") == 0)
-        ESP_LOGI("SMART LOG", "LED is OFF");
+        ESP_LOGI("SMART LOG", "LED is OFF, size now: %d", strlen(context->logs_handle->logs_vars->logs));
 }
 void decoding_logs_task(void* args)
 {
@@ -963,7 +963,10 @@ void decoding_logs_task(void* args)
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             already_in_proc = true;
         }
-        
+        if(*cursor == '\0')
+        {
+            already_in_proc = false;
+        }
         
         if(*cursor != '\0' && xSemaphoreTake(context->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
         {
@@ -1044,6 +1047,24 @@ void logs_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
     
 }
 
+void shift_logs_buffer(LOGS_handle_t* logs_handle)
+{
+    if(xSemaphoreTake(logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
+    {
+        char* cursor = logs_handle->logs_vars->logs;
+        while(cursor-logs_handle->logs_vars->logs < MAX_LOG_BUFFER_SIZE/2 && *cursor != '/')
+            cursor++;
+        cursor++;
+        size_t encompased_size = cursor - logs_handle->logs_vars->logs;
+        memcpy(logs_handle->logs_vars->logs, cursor, strlen(cursor));
+        logs_handle->logs_vars->console_cursor -= encompased_size;
+        logs_handle->logs_vars->ws_cursor -= encompased_size;
+        logs_handle->logs_vars->logs[strlen(cursor)] = '\0';
+        xSemaphoreGive(logs_handle->logs_vars->logs_semaphore);
+    }
+    
+}
+
 void LOGS_task_func(void* args)
 {
     ContextManager* casted_args = (ContextManager*)args;
@@ -1052,6 +1073,11 @@ void LOGS_task_func(void* args)
     {
         logs_event_bits = xEventGroupWaitBits(casted_args->logs_handle->logs_vars->logs_event_group, 
         LOGS_NEW_LOG, pdTRUE, pdFALSE, portMAX_DELAY);
+        if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
+        {
+            shift_logs_buffer(casted_args->logs_handle);
+            ESP_LOGI("MESSAGE", "LOGS BUFFER SHIFTED. Current size: %d", strlen(casted_args->logs_handle->logs_vars->logs));
+        }
         if(casted_args->logs_handle->logs_vars->enabled_console_logs_display == 1)
         {
             xTaskNotifyGive(casted_args->logs_handle->logs_decode_task);
