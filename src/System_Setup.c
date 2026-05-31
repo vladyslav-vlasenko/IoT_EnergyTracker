@@ -112,6 +112,8 @@ typedef enum logs_event_t
     LOGS_WIFI_STATION_GOT_IP = BIT2,
     LOGS_HTTP_SERVER_STARTED = BIT3,
     LOGS_ENABLE_WS_READING = BIT4,
+    LOGS_WS_CONNECTION_SESSION_CLOSED = BIT8,
+    LOGS_WS_LOGS_SESSION_CLOSED = BIT9,
 
     //LED sensor logs
     LOGS_LED_IS_ON = BIT6,
@@ -643,14 +645,18 @@ void NETWORK_connect_to_chosen_access_point(ContextManager* context)
     ESP_ERROR_CHECK(esp_wifi_connect());
 }
 
+//tampered function for freeing session context data
+void free_ctx(void* ctx)
+{}
+
 esp_err_t connection_uri_handler(httpd_req_t* recv)
 {
-    NETWORK_handle_t* casted_ctx = (NETWORK_handle_t*)recv->user_ctx;
+    ContextManager* casted_ctx = (ContextManager*)recv->user_ctx;
     if(recv->method == HTTP_GET)
     {
         int sockfd = httpd_req_to_sockfd(recv);
-        httpd_sess_set_ctx(recv->handle, sockfd, (void*)casted_ctx, NULL);
-        casted_ctx->server_config->cnct_sess_sockfd = sockfd;
+        httpd_sess_set_ctx(recv->handle, sockfd, (void*)casted_ctx, free_ctx);
+        casted_ctx->network_handle->server_config->cnct_sess_sockfd = sockfd;
         ESP_LOGI("MESSAGE", "CONNECTION handshake went well");
         return ESP_OK;
     }
@@ -674,12 +680,12 @@ esp_err_t connection_uri_handler(httpd_req_t* recv)
         ESP_LOGI("MESSAGE", "%s", ws_packet.payload);
         if(strcmp((char*)ws_packet.payload, "scan\0") == 0)
         {
-            xEventGroupSetBits(casted_ctx->network_config->network_events, HTTP_ASK_TO_SCAN_NETWORK);
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_ASK_TO_SCAN_NETWORK);
         }
         if(strstr((char*)ws_packet.payload, "connect") != NULL)
         {
-            sprintf(casted_ctx->server_config->sock_ctx, "%s", ws_packet.payload);
-            xEventGroupSetBits(casted_ctx->network_config->network_events, HTTP_GOT_WIFI_CREDENTIALS);
+            sprintf(casted_ctx->network_handle->server_config->sock_ctx, "%s", ws_packet.payload);
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_GOT_WIFI_CREDENTIALS);
         }
     }
     
@@ -738,12 +744,12 @@ void reply_network_connection(void* args)
 
 esp_err_t logs_display_uri_handler(httpd_req_t* recv)
 {
-    NETWORK_handle_t* casted_ctx = (NETWORK_handle_t*)recv->user_ctx;
+    ContextManager* casted_ctx = (ContextManager*)recv->user_ctx;
     if(recv->method == HTTP_GET)
     {
         int sockfd = httpd_req_to_sockfd(recv);
-        casted_ctx->server_config->logs_sess_sockfd = sockfd;
-        httpd_sess_set_ctx(recv->handle, sockfd, (void*)casted_ctx, NULL);
+        casted_ctx->network_handle->server_config->logs_sess_sockfd = sockfd;
+        httpd_sess_set_ctx(recv->handle, sockfd, (void*)casted_ctx, free_ctx);
         ESP_LOGI("MESSAGE", "LOGS handshake went well");
         return ESP_OK;
     }
@@ -758,6 +764,10 @@ esp_err_t logs_display_uri_handler(httpd_req_t* recv)
     {
         return ESP_OK;
     }
+    else if(ws_packet.type == HTTPD_WS_TYPE_CLOSE)
+    {
+        return ESP_FAIL;
+    }
     int ws_packet_len = ws_packet.len + 1;
     ws_packet.payload = (uint8_t*)malloc(ws_packet_len);
     httpd_ws_recv_frame(recv, &ws_packet, ws_packet_len);
@@ -767,7 +777,7 @@ esp_err_t logs_display_uri_handler(httpd_req_t* recv)
         ESP_LOGI("MESSAGE", "%s", ws_packet.payload);
         if(strcmp((char*)ws_packet.payload, "start") == 0)
         {
-            xEventGroupSetBits(casted_ctx->network_config->network_events, HTTP_START_LOGS_SESSION);
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_START_LOGS_SESSION);
         }
     }
     free(ws_packet.payload);
@@ -791,26 +801,31 @@ void send_logs_to_ws_client(void* args)
 
 void session_close_handler(httpd_handle_t hd, int sockfd)
 {
-    NETWORK_handle_t* user_ctx = (NETWORK_handle_t*)httpd_sess_get_ctx(hd, sockfd);
-    if(sockfd == user_ctx->server_config->cnct_sess_sockfd)
+    ContextManager* user_ctx = (ContextManager*)httpd_sess_get_ctx(hd, sockfd);
+    if(sockfd == user_ctx->network_handle->server_config->cnct_sess_sockfd)
     {
-        ESP_LOGI("MESSAGE", "CONNECTION SESSION CLOSED");
-        user_ctx->server_config->cnct_sess_sockfd = -1;
+        logs_post_log(user_ctx, LOGS_WS_CONNECTION_SESSION_CLOSED);
+        user_ctx->network_handle->server_config->cnct_sess_sockfd = -1;
+    }
+    if(sockfd == user_ctx->network_handle->server_config->logs_sess_sockfd)
+    {
+        logs_post_log(user_ctx, LOGS_WS_LOGS_SESSION_CLOSED);
+        user_ctx->network_handle->server_config->logs_sess_sockfd = -1;
     }
     close(sockfd);
 }
 
-void NETWORK_launch_http_server(NETWORK_handle_t* network_handle)
+void NETWORK_launch_http_server(ContextManager* context)
 {
     httpd_config_t http_server_config = HTTPD_DEFAULT_CONFIG();
     http_server_config.close_fn = session_close_handler;
     http_server_config.core_id = 1;
-    httpd_start(&network_handle->server_config->http_server, &http_server_config);
+    httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
     httpd_uri_t connection_uri = 
     {
         .method = HTTP_GET,
         .uri = "/connection",
-        .user_ctx = (void*)network_handle,
+        .user_ctx = (void*)context,
         .handler = connection_uri_handler,
         .is_websocket = true
     };
@@ -818,13 +833,13 @@ void NETWORK_launch_http_server(NETWORK_handle_t* network_handle)
     {
         .method = HTTP_GET,
         .uri = "/logs",
-        .user_ctx = (void*)network_handle,
+        .user_ctx = (void*)context,
         .handler = logs_display_uri_handler,
         .is_websocket = true
     };
     
-    httpd_register_uri_handler(network_handle->server_config->http_server, &connection_uri);
-    httpd_register_uri_handler(network_handle->server_config->http_server, &logs_display_uri);
+    httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
+    httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
 }
 
 void NETWORK_operation_task(void* network_task_args)
@@ -868,7 +883,7 @@ void NETWORK_operation_task(void* network_task_args)
         }
         if((network_event_bits & WIFI_AP_START) != 0)
         {
-            NETWORK_launch_http_server(casted_args->network_handle);
+            NETWORK_launch_http_server(casted_args);
         }
         if((network_event_bits & HTTP_ASK_TO_SCAN_NETWORK) != 0)
         {
@@ -926,6 +941,10 @@ void logs_put_in_respect_to_code(ContextManager* context, char* code)
         ESP_LOGI("SMART LOG", "HTTP server launched");
     if(strcmp(code, "n04/") == 0)
         ESP_LOGI("SMART LOG", "Websocket logs session launched");
+    if(strcmp(code, "n05/") == 0)
+        ESP_LOGI("SMART LOG", "Websocket connection session closed");
+    if(strcmp(code, "n06/") == 0)
+        ESP_LOGI("SMART LOG", "Websocket logs session closed");
 
     if(strcmp(code, "l01/") == 0)
         ESP_LOGI("SMART LOG", "LED is ON");
@@ -991,6 +1010,19 @@ void logs_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
         if(event_id == LOGS_ENABLE_WS_READING)
         {
             strcat(casted_user_args->logs_handle->logs_vars->logs, "n04/\0");
+            casted_user_args->logs_handle->logs_vars->number_of_logs++;
+            xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
+        }
+        if(event_id == LOGS_WS_CONNECTION_SESSION_CLOSED)
+        {
+            strcat(casted_user_args->logs_handle->logs_vars->logs, "n05/\0");
+            casted_user_args->logs_handle->logs_vars->number_of_logs++;
+            xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
+        }
+        if(event_id == LOGS_WS_LOGS_SESSION_CLOSED)
+        {
+            casted_user_args->logs_handle->logs_vars->enabled_ws_client_logs_display = 0;
+            strcat(casted_user_args->logs_handle->logs_vars->logs, "n06/\0");
             casted_user_args->logs_handle->logs_vars->number_of_logs++;
             xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
         }
