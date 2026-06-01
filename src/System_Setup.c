@@ -87,6 +87,7 @@ typedef struct NETWORK_mqtt_variables
 typedef struct LOGS_variables
 {
     char logs[1024]; //agreed text marks of events
+    char* active_decoding_cursor; //cursor for decoding in decoding task
     char* console_cursor; //place where system stopped displaying logs in console
     char* ws_cursor; //place where system stopped transfering logs to ws client
     int number_of_logs;
@@ -935,20 +936,20 @@ void logs_put_in_respect_to_code(ContextManager* context, char* code)
 {
     if(strcmp(code, "n01/") == 0)
         ESP_LOGI("SMART LOG", "WiFi station launched");
-    if(strcmp(code, "n02/") == 0)
+    else if(strcmp(code, "n02/") == 0)
         ESP_LOGI("SMART LOG", "WiFi access point launched. Host IP : " IPSTR, IP2STR(&context->network_handle->server_config->host_ip_addr));
-    if(strcmp(code, "n03/") == 0)
+    else if(strcmp(code, "n03/") == 0)
         ESP_LOGI("SMART LOG", "HTTP server launched");
-    if(strcmp(code, "n04/") == 0)
+    else if(strcmp(code, "n04/") == 0)
         ESP_LOGI("SMART LOG", "Websocket logs session launched");
-    if(strcmp(code, "n05/") == 0)
+    else if(strcmp(code, "n05/") == 0)
         ESP_LOGI("SMART LOG", "Websocket connection session closed");
-    if(strcmp(code, "n06/") == 0)
+    else if(strcmp(code, "n06/") == 0)
         ESP_LOGI("SMART LOG", "Websocket logs session closed");
 
-    if(strcmp(code, "l01/") == 0)
-        ESP_LOGI("SMART LOG", "LED is ON, size now: %d", strlen(context->logs_handle->logs_vars->logs));
-    if(strcmp(code, "l02/") == 0)
+    else if(strcmp(code, "l01/") == 0)
+        ESP_LOGI("SMART LOG", "LED is ON, size now: %d", strlen(context->logs_handle->logs_vars->console_cursor));
+    else if(strcmp(code, "l02/") == 0)
         ESP_LOGI("SMART LOG", "LED is OFF, size now: %d", strlen(context->logs_handle->logs_vars->logs));
 }
 void decoding_logs_task(void* args)
@@ -962,26 +963,35 @@ void decoding_logs_task(void* args)
         {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             already_in_proc = true;
+            ESP_LOGI("MESSAGE", "SIZE: %d", strlen(context->logs_handle->logs_vars->console_cursor));
         }
-        if(*cursor == '\0')
+        if(xSemaphoreTake(context->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
         {
-            already_in_proc = false;
-        }
-        
-        if(*cursor != '\0' && xSemaphoreTake(context->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
-        {
-            char message[5];
-            char* delimiter = strchr(cursor, '/');
-            int spaned_size = delimiter-cursor+1;
-            memcpy(message, cursor, spaned_size);
-            message[4] = '\0';
-            cursor = delimiter+1;
+            cursor = context->logs_handle->logs_vars->console_cursor;
             if(*cursor == '\0')
             {
                 already_in_proc = false;
+                xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
+                continue;
             }
-            xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
-            logs_put_in_respect_to_code(context, message);
+            
+            else
+            {
+                char message[5];
+                char* delimiter = strchr(cursor, '/');
+                int spaned_size = delimiter-cursor+1;
+                memcpy(message, cursor, spaned_size);
+                message[4] = '\0';
+                cursor = delimiter+1;
+                context->logs_handle->logs_vars->console_cursor = cursor;
+                if(*cursor == '\0')
+                {
+                    already_in_proc = false;
+                }
+                xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
+                logs_put_in_respect_to_code(context, message);
+            }
+            
         }
         
     }
@@ -1052,14 +1062,21 @@ void shift_logs_buffer(LOGS_handle_t* logs_handle)
     if(xSemaphoreTake(logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
     {
         char* cursor = logs_handle->logs_vars->logs;
-        while(cursor-logs_handle->logs_vars->logs < MAX_LOG_BUFFER_SIZE/2 && *cursor != '/')
+        while((strlen(logs_handle->logs_vars->logs)-strlen(cursor)) < MAX_LOG_BUFFER_SIZE/2 || *cursor != '/')
             cursor++;
-        cursor++;
-        size_t encompased_size = cursor - logs_handle->logs_vars->logs;
-        memcpy(logs_handle->logs_vars->logs, cursor, strlen(cursor));
-        logs_handle->logs_vars->console_cursor -= encompased_size;
-        logs_handle->logs_vars->ws_cursor -= encompased_size;
-        logs_handle->logs_vars->logs[strlen(cursor)] = '\0';
+        if(*cursor == '/')
+            cursor++;
+        size_t encompased_size = strlen(logs_handle->logs_vars->logs)-strlen(cursor);
+        size_t remaining_len = strlen(cursor);
+        memmove(logs_handle->logs_vars->logs, cursor, remaining_len+1);
+        if(logs_handle->logs_vars->console_cursor - logs_handle->logs_vars->logs > encompased_size)
+            logs_handle->logs_vars->console_cursor -= encompased_size+4;
+        else
+            logs_handle->logs_vars->console_cursor = logs_handle->logs_vars->logs;
+        if(logs_handle->logs_vars->ws_cursor - logs_handle->logs_vars->logs > encompased_size)
+            logs_handle->logs_vars->ws_cursor -= encompased_size;
+        else
+            logs_handle->logs_vars->ws_cursor = logs_handle->logs_vars->logs;
         xSemaphoreGive(logs_handle->logs_vars->logs_semaphore);
     }
     
@@ -1073,11 +1090,6 @@ void LOGS_task_func(void* args)
     {
         logs_event_bits = xEventGroupWaitBits(casted_args->logs_handle->logs_vars->logs_event_group, 
         LOGS_NEW_LOG, pdTRUE, pdFALSE, portMAX_DELAY);
-        if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
-        {
-            shift_logs_buffer(casted_args->logs_handle);
-            ESP_LOGI("MESSAGE", "LOGS BUFFER SHIFTED. Current size: %d", strlen(casted_args->logs_handle->logs_vars->logs));
-        }
         if(casted_args->logs_handle->logs_vars->enabled_console_logs_display == 1)
         {
             xTaskNotifyGive(casted_args->logs_handle->logs_decode_task);
@@ -1092,6 +1104,11 @@ void LOGS_task_func(void* args)
             }
             
             httpd_queue_work(casted_args->network_handle->server_config->http_server, send_logs_to_ws_client, (void*)casted_args);
+        }
+        if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
+        {
+            shift_logs_buffer(casted_args->logs_handle);
+            ESP_LOGI("MESSAGE", "LOGS BUFFER SHIFTED. Current size: %d", strlen(casted_args->logs_handle->logs_vars->logs));
         }
     }
 }
