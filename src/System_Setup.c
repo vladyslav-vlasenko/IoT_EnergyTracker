@@ -10,7 +10,8 @@ static int led_count = 0;
 
 typedef struct TIMER_variables
 {
-    gptimer_handle_t timer;
+    gptimer_handle_t data_convey_timer;
+    gptimer_handle_t mqtt_logs_timer;
 } TIMER_variables;
 
 
@@ -73,6 +74,8 @@ typedef struct SERVER_variables
 typedef struct NETWORK_mqtt_variables
 {
     esp_mqtt_client_handle_t mqtt_client;
+    char text_buffer[256];
+    SemaphoreHandle_t mqtt_buffer_semaphore;
     union
     {
         uint8_t flags;
@@ -87,9 +90,9 @@ typedef struct NETWORK_mqtt_variables
 typedef struct LOGS_variables
 {
     char logs[1024]; //agreed text marks of events
-    char* active_decoding_cursor; //cursor for decoding in decoding task
     char* console_cursor; //place where system stopped displaying logs in console
     char* ws_cursor; //place where system stopped transfering logs to ws client
+    char* mqtt_cursor; //place where system stopped transfering logs to mqtt broker
     int number_of_logs;
     esp_event_loop_handle_t logs_event_loop;
     esp_event_handler_instance_t logs_event_handler_instance;
@@ -97,6 +100,7 @@ typedef struct LOGS_variables
     SemaphoreHandle_t logs_semaphore;
     uint8_t enabled_console_logs_display : 1;
     uint8_t enabled_ws_client_logs_display : 1;
+    uint8_t enabled_mqtt_client_logs_display : 1;
 
 } LOGS_variables;
 
@@ -115,6 +119,7 @@ typedef enum logs_event_t
     LOGS_ENABLE_WS_READING = BIT4,
     LOGS_WS_CONNECTION_SESSION_CLOSED = BIT8,
     LOGS_WS_LOGS_SESSION_CLOSED = BIT9,
+    LOGS_MQTT_NEED_TO_SEND_LOGS = BIT7,
 
     //LED sensor logs
     LOGS_LED_IS_ON = BIT6,
@@ -225,21 +230,35 @@ bool convey_timer_callback(gptimer_handle_t timer, const gptimer_alarm_event_dat
     //xEventGroupSetBitsFromISR(casted_args->sensor_handle->vars->timer_events, CONVEY_TIMER_DISPLAY_DATA, &higher_prior_task_woken);
     vTaskNotifyGiveFromISR(casted_args->timer_handle->timer_task_handle, &higher_prior_task_woken);
     return higher_prior_task_woken;
-}   
+}
+
+bool mqtt_logs_timer_callback(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_ctx)
+{
+    ContextManager* context = (ContextManager*)user_ctx;
+    BaseType_t if_high_prior_task = pdFALSE;
+    xEventGroupSetBitsFromISR(context->logs_handle->logs_vars->logs_event_group, LOGS_MQTT_NEED_TO_SEND_LOGS, &if_high_prior_task);
+    return if_high_prior_task;
+}
 
 void TIMER_create(ContextManager* context)
 {
     
-    gptimer_alarm_cb_t alarm_cb_cfg = convey_timer_callback;
-    gptimer_event_callbacks_t alarm_cbs = 
+    gptimer_alarm_cb_t data_convey_alarm_cb_cfg = convey_timer_callback;
+    gptimer_event_callbacks_t data_convey_alarm_cbs = 
     {
-        .on_alarm = alarm_cb_cfg
+        .on_alarm = data_convey_alarm_cb_cfg
     };
-    
-    gptimer_register_event_callbacks(context->timer_handle->convey_timer_vars->timer, &alarm_cbs,
+    gptimer_register_event_callbacks(context->timer_handle->convey_timer_vars->data_convey_timer, &data_convey_alarm_cbs,
     (void*)context);
-    ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->timer));
-    ESP_ERROR_CHECK(gptimer_start(context->timer_handle->convey_timer_vars->timer));
+    gptimer_alarm_cb_t mqtt_logs_alarm_cb_cfg = mqtt_logs_timer_callback;
+    gptimer_event_callbacks_t mqtt_logs_cbs = 
+    {
+        .on_alarm = mqtt_logs_alarm_cb_cfg
+    };
+    gptimer_register_event_callbacks(context->timer_handle->convey_timer_vars->mqtt_logs_timer, &mqtt_logs_cbs, (void*)context);
+    ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->data_convey_timer));
+    ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->mqtt_logs_timer));
+    ESP_ERROR_CHECK(gptimer_start(context->timer_handle->convey_timer_vars->data_convey_timer));
 }
 
 
@@ -274,14 +293,22 @@ void context_TIMER_init(ContextManager* context)
         .direction = GPTIMER_COUNT_UP,
         .resolution_hz = 1000000
     };
-    ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->timer));
-    gptimer_alarm_config_t alarm_config = 
+    ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->data_convey_timer));
+    ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->mqtt_logs_timer));
+    gptimer_alarm_config_t data_convey_alarm_config = 
     {
-        .alarm_count = 10 * 1000000,
+        .alarm_count = 20 * 1000000,
         .flags.auto_reload_on_alarm = 1,
-        .reload_count = 0,
+        .reload_count = 0
     };
-    gptimer_set_alarm_action(context->timer_handle->convey_timer_vars->timer, &alarm_config);
+    gptimer_set_alarm_action(context->timer_handle->convey_timer_vars->data_convey_timer, &data_convey_alarm_config);
+    gptimer_alarm_config_t mqtt_logs_alarm_config = 
+    {
+        .alarm_count = 30 * 1000000,
+        .flags.auto_reload_on_alarm = 1,
+        .reload_count = 0
+    };
+    gptimer_set_alarm_action(context->timer_handle->convey_timer_vars->mqtt_logs_timer, &mqtt_logs_alarm_config);
 }
 
 void TIMER_start(ContextManager* context)
@@ -541,6 +568,8 @@ void mqtt_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
     {
         ESP_LOGI("MESSAGE", "CONNECTED TO MQTT SERVER");
         casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled = 1;
+        casted_args->logs_handle->logs_vars->enabled_mqtt_client_logs_display = 1;
+        ESP_ERROR_CHECK(gptimer_start(casted_args->timer_handle->convey_timer_vars->mqtt_logs_timer));
         xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION);
     }
     if(event_id == MQTT_EVENT_PUBLISHED)
@@ -569,8 +598,37 @@ void NETWORK_mqtt_task(void* args)
     {
         .broker = 
         {
-            .address.uri = "mqtts://mqtt3.thingspeak.com:8883",
-            
+            .address.uri = "mqtts://broker.hivemq.com:8883",
+
+            .verification.certificate = "-----BEGIN CERTIFICATE-----\n"
+            "MIIEkjCCA3qgAwIBAgITBn+USionzfP6wq4rAfkI7rnExjANBgkqhkiG9w0BAQsF\n"
+            "ADCBmDELMAkGA1UEBhMCVVMxEDAOBgNVBAgTB0FyaXpvbmExEzARBgNVBAcTClNj\n"
+            "b3R0c2RhbGUxJTAjBgNVBAoTHFN0YXJmaWVsZCBUZWNobm9sb2dpZXMsIEluYy4x\n"
+            "OzA5BgNVBAMTMlN0YXJmaWVsZCBTZXJ2aWNlcyBSb290IENlcnRpZmljYXRlIEF1\n"
+            "dGhvcml0eSAtIEcyMB4XDTE1MDUyNTEyMDAwMFoXDTM3MTIzMTAxMDAwMFowOTEL\n"
+            "MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv\n"
+            "b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj\n"
+            "ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM\n"
+            "9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw\n"
+            "IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6\n"
+            "VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L\n"
+            "93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm\n"
+            "jgSubJrIqg0CAwEAAaOCATEwggEtMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/\n"
+            "BAQDAgGGMB0GA1UdDgQWBBSEGMyFNOy8DJSULghZnMeyEE4KCDAfBgNVHSMEGDAW\n"
+            "gBScXwDfqgHXMCs4iKK4bUqc8hGRgzB4BggrBgEFBQcBAQRsMGowLgYIKwYBBQUH\n"
+            "MAGGImh0dHA6Ly9vY3NwLnJvb3RnMi5hbWF6b250cnVzdC5jb20wOAYIKwYBBQUH\n"
+            "MAKGLGh0dHA6Ly9jcnQucm9vdGcyLmFtYXpvbnRydXN0LmNvbS9yb290ZzIuY2Vy\n"
+            "MD0GA1UdHwQ2MDQwMqAwoC6GLGh0dHA6Ly9jcmwucm9vdGcyLmFtYXpvbnRydXN0\n"
+            "LmNvbS9yb290ZzIuY3JsMBEGA1UdIAQKMAgwBgYEVR0gADANBgkqhkiG9w0BAQsF\n"
+            "AAOCAQEAYjdCXLwQtT6LLOkMm2xF4gcAevnFWAu5CIw+7bMlPLVvUOTNNWqnkzSW\n"
+            "MiGpSESrnO09tKpzbeR/FoCJbM8oAxiDR3mjEH4wW6w7sGDgd9QIpuEdfF7Au/ma\n"
+            "eyKdpwAJfqxGF4PcnCZXmTA5YpaP7dreqsXMGz7KQ2hsVxa81Q4gLv7/wmpdLqBK\n"
+            "bRRYh5TmOTFffHPLkIhqhBGWJ6bt2YFGpn6jcgAKUj6DiAdjd4lpFw85hdKrCEVN\n"
+            "0FE6/V1dN2RMfjCyVSRCnTawXZwXgWHxyvkQAiSr6w10kY17RSlQOYiypok1JR4U\n"
+            "akcjMS9cmvqtmg5iUaQqqcT5NJ0hGA==\n"
+            "-----END CERTIFICATE-----\0"
+            /*.address.uri = "mqtts://mqtt3.thingspeak.com:8883",
+            .verification.skip_cert_common_name_check = true,
             .verification.certificate = "-----BEGIN CERTIFICATE-----\n"
             "MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBh\n"
             "MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
@@ -599,13 +657,14 @@ void NETWORK_mqtt_task(void* args)
             "chDYABPPTHPbqjc1qCmBaZx2vN4Ye5DUys/vZwP9BFohFrH/6j/f3IL16/RZkiMN\n"
             "JCqVJUzKoZHm1Lesh3Sz8W2jmdv51b2EQJ8HmA==\n"
             "-----END CERTIFICATE-----\0"
-
+            */
         },
         .credentials = 
         {
-            .client_id = "HAo6MSMpHygbCi8XOhY9Czk",
+            /*.client_id = "HAo6MSMpHygbCi8XOhY9Czk",
             .username = "HAo6MSMpHygbCi8XOhY9Czk",
-            .authentication.password = "shb9RmFzPbtnrN6fnN6jhc0z"
+            .authentication.password = "shb9RmFzPbtnrN6fnN6jhc0z"*/
+            .client_id = "BuildingPulse"
         }
     };
     casted_args->network_handle->network_mqtt_vars->mqtt_client = esp_mqtt_client_init(&mqtt_client_config);
@@ -613,22 +672,35 @@ void NETWORK_mqtt_task(void* args)
     esp_mqtt_client_register_event(casted_args->network_handle->network_mqtt_vars->mqtt_client, MQTT_EVENT_ANY, mqtt_event_handler, (void*)casted_args);
     ESP_ERROR_CHECK(esp_mqtt_client_start(casted_args->network_handle->network_mqtt_vars->mqtt_client));
     EventBits_t mqtt_bits;
-    const char* topic = "channels/3392943/publish";
+    const char* convey_data_topic = "BuildingPulse_data";//"channels/3398575/publish";
+    const char* mqtt_logs_topic = "BuildingPulse_logs";//"channels/3398557/publish";
     while(1)
     {
-        mqtt_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION|TIMER_MQTT_CONVEY_DATA, pdTRUE, pdFALSE, portMAX_DELAY);
+        mqtt_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION|TIMER_MQTT_CONVEY_DATA|MQTT_SEND_LOGS, pdTRUE, pdFALSE, portMAX_DELAY);
         if((mqtt_bits & MQTT_BROKER_FIRST_CONNECTION)!=0)
         {
             ESP_LOGI("MESSAGE", "CLIENT_ID : %s", mac_str);
             //xEventGroupClearBits(casted_network_handle->network_config->network_events, MQTT_BROKER_FIRST_CONNECTION);
-            esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, topic, "field1=WAITING FOR new DATA", 17, 1, true);
+            esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, "field1=WAITING FOR new DATA", 27, 1, true);
         }
-        if((mqtt_bits & TIMER_MQTT_CONVEY_DATA) != 0)
+        if((mqtt_bits & TIMER_MQTT_CONVEY_DATA) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         {
             ESP_LOGI("MESSAGE", "DATA SENT");
             char data[32];
-            int data_len = sprintf(data, "field1=%d", casted_args->general->led_last_count);
-            esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, topic, data, data_len, 1, true);
+            int data_len = sprintf(data, "%d", casted_args->general->led_last_count);
+            esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, data, data_len, 1, true);
+        }
+        if((mqtt_bits & MQTT_SEND_LOGS) != 0)
+        {
+            if(xSemaphoreTake(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore, portMAX_DELAY))
+            {
+                esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, mqtt_logs_topic, casted_args->network_handle->network_mqtt_vars->text_buffer, strlen(casted_args->network_handle->network_mqtt_vars->text_buffer), 1, true);
+                ESP_LOGI("MQTT", "%s", casted_args->network_handle->network_mqtt_vars->text_buffer);
+                casted_args->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
+                xSemaphoreGive(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
+            }
+            
+            ESP_LOGI("SENT", "LOGS SENT VIA MQTT");
         }
     }
     
@@ -920,6 +992,9 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->server_config->sock_ctx = (char*)malloc(1024);
     context->network_handle->network_config->flags.is_connected = 0;
     context->network_handle->network_config->flags.wrong_pwd_entered = 0;
+    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
+    context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
+    context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore = xSemaphoreCreateMutex();
 }
 
 void NETWORK_start(ContextManager* context)
@@ -1077,9 +1152,52 @@ void shift_logs_buffer(LOGS_handle_t* logs_handle)
             logs_handle->logs_vars->ws_cursor -= encompased_size;
         else
             logs_handle->logs_vars->ws_cursor = logs_handle->logs_vars->logs;
+        if(logs_handle->logs_vars->mqtt_cursor - logs_handle->logs_vars->logs > encompased_size)
+            logs_handle->logs_vars->mqtt_cursor -= encompased_size;
+        else
+            logs_handle->logs_vars->mqtt_cursor = logs_handle->logs_vars->logs;
         xSemaphoreGive(logs_handle->logs_vars->logs_semaphore);
     }
     
+}
+
+BaseType_t logs_mqtt_check_if_needed_to_send(ContextManager* context)
+{
+    if(xSemaphoreTake(context->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY) && 
+    xSemaphoreTake(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore, portMAX_DELAY))
+    {
+        if(*context->logs_handle->logs_vars->mqtt_cursor == '\0')
+        {
+            xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
+            xSemaphoreGive(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
+            return pdFALSE;
+        }
+        char* cursor = context->logs_handle->logs_vars->mqtt_cursor;
+        while(*cursor != '\0')
+        {
+            char message[5];
+            char* delimiter = strchr(cursor, '/');
+            int spaned_size = delimiter-cursor+1;
+            memcpy(message, cursor, spaned_size);
+            message[4] = '\0';
+            if(strcmp(message, "l01/")!=0 && strcmp(message, "l02/")!=0)
+            {
+                strcat(context->network_handle->network_mqtt_vars->text_buffer, message);
+            }
+            cursor = delimiter+1;
+            ESP_LOGI("MQTT", "%s", message);
+        }
+        context->logs_handle->logs_vars->mqtt_cursor = cursor;
+        xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
+        if(strlen(context->network_handle->network_mqtt_vars->text_buffer) == 0)
+        {
+            xSemaphoreGive(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
+            return pdFALSE;
+        }
+        xSemaphoreGive(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
+        return pdTRUE;
+    }
+    return pdFALSE;
 }
 
 void LOGS_task_func(void* args)
@@ -1089,21 +1207,36 @@ void LOGS_task_func(void* args)
     while(1)
     {
         logs_event_bits = xEventGroupWaitBits(casted_args->logs_handle->logs_vars->logs_event_group, 
-        LOGS_NEW_LOG, pdTRUE, pdFALSE, portMAX_DELAY);
-        if(casted_args->logs_handle->logs_vars->enabled_console_logs_display == 1)
+        LOGS_NEW_LOG|LOGS_MQTT_NEED_TO_SEND_LOGS, pdTRUE, pdFALSE, portMAX_DELAY);
+        if((logs_event_bits & LOGS_NEW_LOG) != 0)
         {
-            xTaskNotifyGive(casted_args->logs_handle->logs_decode_task);
-        }
-        if(casted_args->logs_handle->logs_vars->enabled_ws_client_logs_display == 1)
-        {
-            if(xSemaphoreTake(casted_args->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
+            if(casted_args->logs_handle->logs_vars->enabled_console_logs_display == 1)
             {
-                sprintf(casted_args->network_handle->server_config->sock_ctx, "%s", casted_args->logs_handle->logs_vars->ws_cursor);
-                casted_args->logs_handle->logs_vars->ws_cursor = casted_args->logs_handle->logs_vars->logs + strlen(casted_args->logs_handle->logs_vars->logs);
-                xSemaphoreGive(casted_args->logs_handle->logs_vars->logs_semaphore);
+                xTaskNotifyGive(casted_args->logs_handle->logs_decode_task);
             }
-            
-            httpd_queue_work(casted_args->network_handle->server_config->http_server, send_logs_to_ws_client, (void*)casted_args);
+            if(casted_args->logs_handle->logs_vars->enabled_ws_client_logs_display == 1)
+            {
+                if(xSemaphoreTake(casted_args->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
+                {
+                    sprintf(casted_args->network_handle->server_config->sock_ctx, "%s", casted_args->logs_handle->logs_vars->ws_cursor);
+                    casted_args->logs_handle->logs_vars->ws_cursor = casted_args->logs_handle->logs_vars->logs + strlen(casted_args->logs_handle->logs_vars->logs);
+                    xSemaphoreGive(casted_args->logs_handle->logs_vars->logs_semaphore);
+                }
+                
+                httpd_queue_work(casted_args->network_handle->server_config->http_server, send_logs_to_ws_client, (void*)casted_args);
+            }
+        }
+        if((logs_event_bits & LOGS_MQTT_NEED_TO_SEND_LOGS) != 0 && casted_args->logs_handle->logs_vars->enabled_mqtt_client_logs_display == 1)
+        {
+            if(logs_mqtt_check_if_needed_to_send(casted_args))
+            {
+                xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_SEND_LOGS);
+                ESP_LOGI("FULL", "SENDING LOGS TO MQTT CLIENT");
+            }
+            else
+            {
+                ESP_LOGI("EMPTY", "LOGS TO MQTT CLIENT EMPTY");
+            }
         }
         if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
         {
@@ -1115,7 +1248,7 @@ void LOGS_task_func(void* args)
 
 void LOGS_start(ContextManager* context)
 {
-    xTaskCreatePinnedToCore(decoding_logs_task, "decoding_logs", 2048, (void*)context, 3, &context->logs_handle->logs_decode_task, 0);
+    xTaskCreatePinnedToCore(decoding_logs_task, "decoding_logs", 4096, (void*)context, 3, &context->logs_handle->logs_decode_task, 0);
     xTaskCreatePinnedToCore(LOGS_task_func, "LOGS_task_func", 2048, (void*)context, 4, &context->logs_handle->logs_task, 0);
 }
 
@@ -1140,8 +1273,10 @@ void context_LOGS_init(ContextManager* context)
     context->logs_handle->logs_vars->number_of_logs = 0;
     context->logs_handle->logs_vars->enabled_console_logs_display = 1;
     context->logs_handle->logs_vars->enabled_ws_client_logs_display = 0;
+    context->logs_handle->logs_vars->enabled_mqtt_client_logs_display = 0;
     context->logs_handle->logs_vars->ws_cursor = context->logs_handle->logs_vars->logs;
     context->logs_handle->logs_vars->console_cursor = context->logs_handle->logs_vars->logs;
+    context->logs_handle->logs_vars->mqtt_cursor = context->logs_handle->logs_vars->logs;
     
 }
 
