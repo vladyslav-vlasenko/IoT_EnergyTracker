@@ -85,7 +85,9 @@ typedef struct LOGS_handle_t
 
 typedef struct General
 {
-    int led_last_count;
+    int active_led_blynk_counter;
+    int result_led_blynk_counter;
+    SemaphoreHandle_t led_counter_semaphore;
 } General;
 
 typedef struct ContextManager

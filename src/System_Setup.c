@@ -6,7 +6,6 @@ ESP_EVENT_DEFINE_BASE(MY_NETWORK_EVENT);
 ESP_EVENT_DEFINE_BASE(LOG_SYSTEM_EVENT);
 static int num_connection_retries = 0;
 static bool reconnection = false;
-static int led_count = 0;
 
 typedef struct TIMER_variables
 {
@@ -133,6 +132,9 @@ void logs_post_log(ContextManager* context, logs_event_t event);
 void new_ContextManager_handle(ContextManager* context)
 {
     context->general = (General*)heap_caps_malloc(sizeof(General), MALLOC_CAP_8BIT);
+    context->general->active_led_blynk_counter = 0;
+    context->general->result_led_blynk_counter = 0;
+    context->general->led_counter_semaphore = xSemaphoreCreateMutex();
 }
 
 void context_LEDsensor_init(ContextManager* context)
@@ -175,7 +177,6 @@ bool IRAM_ATTR CheckADCvalueMore(adc_continuous_handle_t handle, const adc_conti
         if(p->type1.data>300 && casted_user_data->vars->if_LED_is_ON == false)
         {
             vTaskNotifyGiveFromISR(casted_user_data->vars->LEDtaskHandler, &higher_prior_task);
-            led_count++;
             break;
         }
         else if(p->type1.data<290 && casted_user_data->vars->if_LED_is_ON == true)
@@ -197,6 +198,11 @@ void Task_func(void* LED_sensor_data)
         if(!casted_LEDdata->if_LED_is_ON)
         {
             logs_post_log(context, LOGS_LED_IS_ON);
+            if(xSemaphoreTake(context->general->led_counter_semaphore, portMAX_DELAY))
+            {
+                context->general->active_led_blynk_counter++;
+                xSemaphoreGive(context->general->led_counter_semaphore);
+            }
             casted_LEDdata->if_LED_is_ON = true;
         }
         else if(casted_LEDdata->if_LED_is_ON)
@@ -220,13 +226,11 @@ void LEDsensor_start(ContextManager* context)
 bool convey_timer_callback(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_ctx)
 {
     ContextManager* casted_args = (ContextManager*)user_ctx;
-    casted_args->general->led_last_count = led_count;
-    led_count = 0;
     BaseType_t higher_prior_task_woken = pdFALSE;
-    if(casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
+    /*if(casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
     {
         xEventGroupSetBitsFromISR(casted_args->network_handle->network_config->network_events, TIMER_MQTT_CONVEY_DATA, &higher_prior_task_woken);
-    }
+    }*/
     //xEventGroupSetBitsFromISR(casted_args->sensor_handle->vars->timer_events, CONVEY_TIMER_DISPLAY_DATA, &higher_prior_task_woken);
     vTaskNotifyGiveFromISR(casted_args->timer_handle->timer_task_handle, &higher_prior_task_woken);
     return higher_prior_task_woken;
@@ -275,11 +279,21 @@ void TIMER_task(void* args)
         //    ESP_LOGI("REPORT", "LED Counter : %d", casted_args->sensor_handle->vars->last_led_count);
         //}
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if(xSemaphoreTake(casted_args->general->led_counter_semaphore, portMAX_DELAY))
+        {
+            casted_args->general->result_led_blynk_counter = casted_args->general->active_led_blynk_counter;
+            casted_args->general->active_led_blynk_counter = 0;
+            xSemaphoreGive(casted_args->general->led_counter_semaphore);
+        }
+        if(casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
+        {
+            xEventGroupSetBits(casted_args->network_handle->network_config->network_events, TIMER_MQTT_CONVEY_DATA);
+        }
         //if(convey_timer_args.network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         //{
          //  xEventGroupSetBits(convey_timer_args.network_handle->network_config->network_events, TIMER_MQTT_CONVEY_DATA);
         //}
-        ESP_LOGI("REPORT", "LED Counter : %d", casted_args->general->led_last_count);
+        ESP_LOGI("REPORT", "LED Counter : %d", casted_args->general->result_led_blynk_counter);
     }
 }
 
@@ -687,7 +701,8 @@ void NETWORK_mqtt_task(void* args)
         {
             ESP_LOGI("MESSAGE", "DATA SENT");
             char data[32];
-            int data_len = sprintf(data, "%d", casted_args->general->led_last_count);
+            int data_len = 0;
+            data_len = sprintf(data, "%d", casted_args->general->result_led_blynk_counter);
             esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, data, data_len, 1, true);
         }
         if((mqtt_bits & MQTT_SEND_LOGS) != 0)
