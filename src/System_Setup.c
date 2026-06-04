@@ -119,6 +119,8 @@ typedef enum logs_event_t
     LOGS_WS_CONNECTION_SESSION_CLOSED = BIT8,
     LOGS_WS_LOGS_SESSION_CLOSED = BIT9,
     LOGS_MQTT_NEED_TO_SEND_LOGS = BIT7,
+    LOGS_MQTT_DATA_SENT = BIT10,
+    LOGS_MQTT_LOGS_SENT = BIT11,
 
     //LED sensor logs
     LOGS_LED_IS_ON = BIT6,
@@ -174,12 +176,12 @@ bool IRAM_ATTR CheckADCvalueMore(adc_continuous_handle_t handle, const adc_conti
     for(int i = 0; i<edata->size/SOC_ADC_DIGI_RESULT_BYTES; i++)
     {
         adc_digi_output_data_t* p = (adc_digi_output_data_t*)(edata->conv_frame_buffer) + i;
-        if(p->type1.data>300 && casted_user_data->vars->if_LED_is_ON == false)
+        if(p->type1.data>220 && casted_user_data->vars->if_LED_is_ON == false)
         {
             vTaskNotifyGiveFromISR(casted_user_data->vars->LEDtaskHandler, &higher_prior_task);
             break;
         }
-        else if(p->type1.data<290 && casted_user_data->vars->if_LED_is_ON == true)
+        else if(p->type1.data<210 && casted_user_data->vars->if_LED_is_ON == true)
         {
             vTaskNotifyGiveFromISR(casted_user_data->vars->LEDtaskHandler, &higher_prior_task);
             break;
@@ -641,43 +643,9 @@ void NETWORK_mqtt_task(void* args)
             "0FE6/V1dN2RMfjCyVSRCnTawXZwXgWHxyvkQAiSr6w10kY17RSlQOYiypok1JR4U\n"
             "akcjMS9cmvqtmg5iUaQqqcT5NJ0hGA==\n"
             "-----END CERTIFICATE-----\0"
-            /*.address.uri = "mqtts://mqtt3.thingspeak.com:8883",
-            .verification.skip_cert_common_name_check = true,
-            .verification.certificate = "-----BEGIN CERTIFICATE-----\n"
-            "MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBh\n"
-            "MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
-            "d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n"
-            "MjAeFw0yMTAzMzAwMDAwMDBaFw0zMTAzMjkyMzU5NTlaMFkxCzAJBgNVBAYTAlVT\n"
-            "MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxMzAxBgNVBAMTKkRpZ2lDZXJ0IEdsb2Jh\n"
-            "bCBHMiBUTFMgUlNBIFNIQTI1NiAyMDIwIENBMTCCASIwDQYJKoZIhvcNAQEBBQAD\n"
-            "ggEPADCCAQoCggEBAMz3EGJPprtjb+2QUlbFbSd7ehJWivH0+dbn4Y+9lavyYEEV\n"
-            "cNsSAPonCrVXOFt9slGTcZUOakGUWzUb+nv6u8W+JDD+Vu/E832X4xT1FE3LpxDy\n"
-            "FuqrIvAxIhFhaZAmunjZlx/jfWardUSVc8is/+9dCopZQ+GssjoP80j812s3wWPc\n"
-            "3kbW20X+fSP9kOhRBx5Ro1/tSUZUfyyIxfQTnJcVPAPooTncaQwywa8WV0yUR0J8\n"
-            "osicfebUTVSvQpmowQTCd5zWSOTOEeAqgJnwQ3DPP3Zr0UxJqyRewg2C/Uaoq2yT\n"
-            "zGJSQnWS+Jr6Xl6ysGHlHx+5fwmY6D36g39HaaECAwEAAaOCAYIwggF+MBIGA1Ud\n"
-            "EwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYEFHSFgMBmx9833s+9KTeqAx2+7c0XMB8G\n"
-            "A1UdIwQYMBaAFE4iVCAYlebjbuYP+vq5Eu0GF485MA4GA1UdDwEB/wQEAwIBhjAd\n"
-            "BgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwdgYIKwYBBQUHAQEEajBoMCQG\n"
-            "CCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2VydC5jb20wQAYIKwYBBQUHMAKG\n"
-            "NGh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEdsb2JhbFJvb3RH\n"
-            "Mi5jcnQwQgYDVR0fBDswOTA3oDWgM4YxaHR0cDovL2NybDMuZGlnaWNlcnQuY29t\n"
-            "L0RpZ2lDZXJ0R2xvYmFsUm9vdEcyLmNybDA9BgNVHSAENjA0MAsGCWCGSAGG/WwC\n"
-            "ATAHBgVngQwBATAIBgZngQwBAgEwCAYGZ4EMAQICMAgGBmeBDAECAzANBgkqhkiG\n"
-            "9w0BAQsFAAOCAQEAkPFwyyiXaZd8dP3A+iZ7U6utzWX9upwGnIrXWkOH7U1MVl+t\n"
-            "wcW1BSAuWdH/SvWgKtiwla3JLko716f2b4gp/DA/JIS7w7d7kwcsr4drdjPtAFVS\n"
-            "slme5LnQ89/nD/7d+MS5EHKBCQRfz5eeLjJ1js+aWNJXMX43AYGyZm0pGrFmCW3R\n"
-            "bpD0ufovARTFXFZkAdl9h6g4U5+LXUZtXMYnhIHUfoyMo5tS58aI7Dd8KvvwVVo4\n"
-            "chDYABPPTHPbqjc1qCmBaZx2vN4Ye5DUys/vZwP9BFohFrH/6j/f3IL16/RZkiMN\n"
-            "JCqVJUzKoZHm1Lesh3Sz8W2jmdv51b2EQJ8HmA==\n"
-            "-----END CERTIFICATE-----\0"
-            */
         },
         .credentials = 
         {
-            /*.client_id = "HAo6MSMpHygbCi8XOhY9Czk",
-            .username = "HAo6MSMpHygbCi8XOhY9Czk",
-            .authentication.password = "shb9RmFzPbtnrN6fnN6jhc0z"*/
             .client_id = "BuildingPulse"
         }
     };
@@ -686,15 +654,14 @@ void NETWORK_mqtt_task(void* args)
     esp_mqtt_client_register_event(casted_args->network_handle->network_mqtt_vars->mqtt_client, MQTT_EVENT_ANY, mqtt_event_handler, (void*)casted_args);
     ESP_ERROR_CHECK(esp_mqtt_client_start(casted_args->network_handle->network_mqtt_vars->mqtt_client));
     EventBits_t mqtt_bits;
-    const char* convey_data_topic = "BuildingPulse_data";//"channels/3398575/publish";
-    const char* mqtt_logs_topic = "BuildingPulse_logs";//"channels/3398557/publish";
+    const char* convey_data_topic = "BuildingPulse_data";
+    const char* mqtt_logs_topic = "BuildingPulse_logs";
     while(1)
     {
         mqtt_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION|TIMER_MQTT_CONVEY_DATA|MQTT_SEND_LOGS, pdTRUE, pdFALSE, portMAX_DELAY);
         if((mqtt_bits & MQTT_BROKER_FIRST_CONNECTION)!=0)
         {
             ESP_LOGI("MESSAGE", "CLIENT_ID : %s", mac_str);
-            //xEventGroupClearBits(casted_network_handle->network_config->network_events, MQTT_BROKER_FIRST_CONNECTION);
             esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, "field1=WAITING FOR new DATA", 27, 1, true);
         }
         if((mqtt_bits & TIMER_MQTT_CONVEY_DATA) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
@@ -704,12 +671,14 @@ void NETWORK_mqtt_task(void* args)
             int data_len = 0;
             data_len = sprintf(data, "%d", casted_args->general->result_led_blynk_counter);
             esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, data, data_len, 1, true);
+            logs_post_log(casted_args, LOGS_MQTT_DATA_SENT);
         }
         if((mqtt_bits & MQTT_SEND_LOGS) != 0)
         {
             if(xSemaphoreTake(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore, portMAX_DELAY))
             {
                 esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, mqtt_logs_topic, casted_args->network_handle->network_mqtt_vars->text_buffer, strlen(casted_args->network_handle->network_mqtt_vars->text_buffer), 1, true);
+                logs_post_log(casted_args, LOGS_MQTT_LOGS_SENT);
                 ESP_LOGI("MQTT", "%s", casted_args->network_handle->network_mqtt_vars->text_buffer);
                 casted_args->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
                 xSemaphoreGive(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
@@ -1036,6 +1005,10 @@ void logs_put_in_respect_to_code(ContextManager* context, char* code)
         ESP_LOGI("SMART LOG", "Websocket connection session closed");
     else if(strcmp(code, "n06/") == 0)
         ESP_LOGI("SMART LOG", "Websocket logs session closed");
+    else if(strcmp(code, "n07/") == 0)
+        ESP_LOGI("SMART LOG", "MQTT data sent");
+    else if(strcmp(code, "n08/") == 0)
+        ESP_LOGI("SMART LOG", "MQTT logs sent");
 
     else if(strcmp(code, "l01/") == 0)
         ESP_LOGI("SMART LOG", "LED is ON, size now: %d", strlen(context->logs_handle->logs_vars->console_cursor));
@@ -1126,6 +1099,20 @@ void logs_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
         {
             casted_user_args->logs_handle->logs_vars->enabled_ws_client_logs_display = 0;
             strcat(casted_user_args->logs_handle->logs_vars->logs, "n06/\0");
+            casted_user_args->logs_handle->logs_vars->number_of_logs++;
+            xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
+        }
+
+        if(event_id == LOGS_MQTT_DATA_SENT)
+        {
+            strcat(casted_user_args->logs_handle->logs_vars->logs, "n07/\0");
+            casted_user_args->logs_handle->logs_vars->number_of_logs++;
+            xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
+        }
+
+        if(event_id == LOGS_MQTT_LOGS_SENT)
+        {
+            strcat(casted_user_args->logs_handle->logs_vars->logs, "n08/\0");
             casted_user_args->logs_handle->logs_vars->number_of_logs++;
             xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
         }
