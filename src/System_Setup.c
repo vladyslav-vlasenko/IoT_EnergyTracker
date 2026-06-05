@@ -6,6 +6,10 @@ ESP_EVENT_DEFINE_BASE(MY_NETWORK_EVENT);
 ESP_EVENT_DEFINE_BASE(LOG_SYSTEM_EVENT);
 static int num_connection_retries = 0;
 static bool reconnection = false;
+const char* convey_data_topic = "BuildingPulse_data";
+const char* mqtt_logs_topic = "BuildingPulse_logs";
+const char* mqtt_manage_recv_topic = "BuildingPulse_manage_recv";
+const char* mqtt_manage_send_topic = "BuildingPulse_manage_send";
 
 typedef struct TIMER_variables
 {
@@ -41,7 +45,7 @@ typedef struct NETWORK_variables
     esp_netif_t* wifi_sta_if;
     esp_event_handler_instance_t wifi_event_handler_instance;
     esp_event_handler_instance_t ip_event_handler_instance;
-    wifi_config_t wifi_config;
+    wifi_config_t wifi_sta_config;
     wifi_ap_record_t* all_access_points;
     int number_of_access_points;
     int connected_network_num;
@@ -54,6 +58,7 @@ typedef struct NETWORK_variables
             uint8_t is_connected : 1;
             uint8_t was_disconnected : 1;
             uint8_t wrong_pwd_entered : 1;
+            uint8_t if_sta_restarting : 1;
         };
     } flags;
 } NETWORK_variables;
@@ -65,6 +70,7 @@ typedef struct SERVER_variables
     httpd_req_t* session_recv;
     esp_ip4_addr_t host_ip_addr;
     esp_ip4_addr_t client_ip_addr;
+    uint8_t if_turning_off : 1;
     int cnct_sess_sockfd; //sockfd refered to connection session
     int logs_sess_sockfd; //sockfd refered to logs display session
     char* sock_ctx;
@@ -75,6 +81,8 @@ typedef struct NETWORK_mqtt_variables
     esp_mqtt_client_handle_t mqtt_client;
     char text_buffer[256];
     SemaphoreHandle_t mqtt_buffer_semaphore;
+    QueueHandle_t mqtt_command_queue;
+    EventGroupHandle_t mqtt_event_group;
     union
     {
         uint8_t flags;
@@ -103,11 +111,32 @@ typedef struct LOGS_variables
 
 } LOGS_variables;
 
-typedef enum my_network_events_t
+typedef enum network_event_t
 {
-    MY_NETWORK_WRONG_PWD = 0, //incorrect password
-    MY_NETWORK_UNESTAB_CNCT = -1 //unestablished connection
-} my_network_events_t;
+    //Events regarding WiFi interfaces
+    WIFI_START = BIT0,
+    WIFI_CONNECTED = BIT1, 
+    WIFI_DISCONNECTED = BIT2,
+    WIFI_AP_START = BIT4,
+    WIFI_AP_TURN_OFF = BIT8,
+    WIFI_AP_TURN_ON = BIT9,
+    //Events regarding HTTP server
+    HTTP_ASK_TO_SCAN_NETWORK = BIT4,
+    HTTP_GOT_WIFI_CREDENTIALS = BIT5,
+    HTTP_START_LOGS_SESSION = BIT6,
+    HTTP_SERVER_LAUNCHED = BIT7,
+    //Events regarding MQTT transfer
+    TIMER_MQTT_CONVEY_DATA = BIT1,
+    MQTT_TASK_IN_PROCESS = BIT2,
+    MQTT_BROKER_CONNECTED = BIT3,
+    MQTT_BROKER_FIRST_CONNECTION = BIT4,
+    MQTT_SEND_LOGS = BIT5,
+    MQTT_RECEIVED_COMMAND = BIT6,
+    MQTT_BROKER_RECONNECT = BIT7,
+    MQTT_STOP_FOR_STA_RESTART = BIT8,
+    MQTT_PROCEED = BIT9
+
+} network_event_t;
 
 typedef enum logs_event_t
 {   //Network logs
@@ -289,7 +318,7 @@ void TIMER_task(void* args)
         }
         if(casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         {
-            xEventGroupSetBits(casted_args->network_handle->network_config->network_events, TIMER_MQTT_CONVEY_DATA);
+            xEventGroupSetBits(casted_args->network_handle->network_mqtt_vars->mqtt_event_group, TIMER_MQTT_CONVEY_DATA);
         }
         //if(convey_timer_args.network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         //{
@@ -436,8 +465,18 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
     {
         if(event_id == WIFI_EVENT_STA_START)
         {
-            xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_START);
+            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
+                esp_wifi_connect();
+            else
+                xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_START);
             logs_post_log(casted_handler_arg, LOGS_WIFI_STATION_LAUNCHED);
+        }
+        if(event_id == WIFI_EVENT_STA_STOP)
+        {
+            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
+            {
+                
+            }
         }
         else if(event_id == WIFI_EVENT_STA_DISCONNECTED && reconnection == false)
         {
@@ -469,8 +508,17 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
     {
         if(event_id == IP_EVENT_STA_GOT_IP)
         {
-            ip_event_got_ip_t* casted_event_data = (ip_event_got_ip_t*)event_data;
-            xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_CONNECTED);
+            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
+            {
+                xEventGroupSetBits(casted_handler_arg->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_PROCEED);
+                vTaskResume(casted_handler_arg->network_handle->mqtt_task);
+            }
+            else
+            {
+                ip_event_got_ip_t* casted_event_data = (ip_event_got_ip_t*)event_data;
+                xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_CONNECTED);
+            }
+            
         }
     }
     else if(event_base == ESP_HTTP_SERVER_EVENT)
@@ -547,13 +595,13 @@ void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle)
         char* ptr = network_handle->server_config->sock_ctx;
         for(int i = 0; i<network_handle->network_config->number_of_access_points; i++)
         {
-            ESP_LOGI("NETWORKS", "Network %d : %s", i+1, network_handle->network_config->all_access_points[i].ssid);
+            //ESP_LOGI("NETWORKS", "Network %d : %s", i+1, network_handle->network_config->all_access_points[i].ssid);
             int len = sprintf(ptr, "Network %d : %s\n\r", i+1, network_handle->network_config->all_access_points[i].ssid);
             //int len = sprintf(ptr, "Network %d : %.32s\n", i+1, (char*)network_handle->network_config->all_access_points[i].ssid);
             ptr += len;
         }
         *ptr = '\0';
-        ESP_LOGI("NETWORKS", "IN CONTEXT %s", network_handle->server_config->sock_ctx);
+        //ESP_LOGI("NETWORKS", "IN CONTEXT %s", network_handle->server_config->sock_ctx);
     }
 }
 
@@ -570,7 +618,7 @@ void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, wifi_ap_recor
     {
         .sta = station_configs
     };
-    network_handle->network_config->wifi_config = wifi_cfg;
+    network_handle->network_config->wifi_sta_config = wifi_cfg;
     esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
 }
 
@@ -586,25 +634,45 @@ void mqtt_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
         casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled = 1;
         casted_args->logs_handle->logs_vars->enabled_mqtt_client_logs_display = 1;
         ESP_ERROR_CHECK(gptimer_start(casted_args->timer_handle->convey_timer_vars->mqtt_logs_timer));
-        xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION);
+        xEventGroupSetBits(casted_args->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION);
     }
     if(event_id == MQTT_EVENT_PUBLISHED)
     {
         ESP_LOGI("MESSAGE", "MQTT MESSAGE PUBLISHED");
     }
-    if(event_id == MQTT_EVENT_DISCONNECTED || event_id == MQTT_EVENT_ERROR)
+    if(event_id == MQTT_EVENT_SUBSCRIBED)
+    {
+        ESP_LOGI("MESSAGE", "MQTT SUBSCRIBED TOPIC");
+    }
+    if(event_id == MQTT_EVENT_DATA)
     {
         esp_mqtt_event_handle_t casted_event_data = (esp_mqtt_event_handle_t)event_data;
-        if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
+        if(strcmp(casted_event_data->topic, mqtt_manage_recv_topic) == 0)
         {
-            ESP_LOGI("MESSAGE", "TCP ERROR");
+            int command_size = casted_event_data->data_len + 1;
+            char* command = (char*)heap_caps_malloc(command_size, MALLOC_CAP_8BIT);
+            memcpy(command, casted_event_data->data, casted_event_data->data_len);
+            command[command_size-1] = '\0';
+            ESP_LOGI("MQTT", "GOT MESSAGE: %s", command);
+            xQueueSend(casted_args->network_handle->network_mqtt_vars->mqtt_command_queue, &command, 10);
+            xEventGroupSetBits(casted_args->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_RECEIVED_COMMAND);
         }
     }
+    /*if(event_id == MQTT_EVENT_DISCONNECTED)
+    {
+        if(casted_args->network_handle->server_config->if_turning_off == 1)
+        {
+            esp_mqtt_client_reconnect(casted_args->network_handle->network_mqtt_vars->mqtt_client);
+        }
+    }*/
+
     
 }
 void NETWORK_mqtt_task(void* args)
 {
     ContextManager* casted_args = (ContextManager*)args;
+    casted_args->network_handle->network_mqtt_vars->mqtt_event_group = xEventGroupCreate();
+    casted_args->network_handle->network_mqtt_vars->mqtt_command_queue = xQueueCreate(10, sizeof(char*));
     uint8_t esp_mac[6];
     esp_read_mac(esp_mac, ESP_MAC_WIFI_STA);
     char mac_str[13];
@@ -654,15 +722,44 @@ void NETWORK_mqtt_task(void* args)
     esp_mqtt_client_register_event(casted_args->network_handle->network_mqtt_vars->mqtt_client, MQTT_EVENT_ANY, mqtt_event_handler, (void*)casted_args);
     ESP_ERROR_CHECK(esp_mqtt_client_start(casted_args->network_handle->network_mqtt_vars->mqtt_client));
     EventBits_t mqtt_bits;
-    const char* convey_data_topic = "BuildingPulse_data";
-    const char* mqtt_logs_topic = "BuildingPulse_logs";
+    
     while(1)
     {
-        mqtt_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION|TIMER_MQTT_CONVEY_DATA|MQTT_SEND_LOGS, pdTRUE, pdFALSE, portMAX_DELAY);
+        mqtt_bits = xEventGroupWaitBits(casted_args->network_handle->network_mqtt_vars->mqtt_event_group, 
+            MQTT_BROKER_CONNECTED|MQTT_BROKER_FIRST_CONNECTION|TIMER_MQTT_CONVEY_DATA|MQTT_SEND_LOGS|MQTT_RECEIVED_COMMAND|MQTT_STOP_FOR_STA_RESTART
+            , pdTRUE, pdFALSE, portMAX_DELAY);
         if((mqtt_bits & MQTT_BROKER_FIRST_CONNECTION)!=0)
         {
             ESP_LOGI("MESSAGE", "CLIENT_ID : %s", mac_str);
             esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, "field1=WAITING FOR new DATA", 27, 1, true);
+            int msg_id = esp_mqtt_client_subscribe_single(casted_args->network_handle->network_mqtt_vars->mqtt_client, mqtt_manage_recv_topic, 1);
+            switch (msg_id)
+            {
+                case -1:
+                {
+                    ESP_LOGI("MQTT ERROR", "CAN'T SUBSCRIBE TOPIC");
+                    break;
+                }
+                case -2:
+                {
+                    ESP_LOGI("MQTT ERROR", "FULL OUTBOX");
+                    break;
+                }
+                default:
+                {}
+            }
+        }
+
+        if((mqtt_bits & MQTT_STOP_FOR_STA_RESTART) != 0 && casted_args->network_handle->network_config->flags.if_sta_restarting == 1)
+        {
+            esp_mqtt_client_stop(casted_args->network_handle->network_mqtt_vars->mqtt_client);
+            vTaskSuspend(NULL);
+        }
+        if((mqtt_bits & MQTT_PROCEED) != 0 && casted_args->network_handle->network_config->flags.if_sta_restarting == 1)
+        {
+            esp_mqtt_client_start(casted_args->network_handle->network_mqtt_vars->mqtt_client);
+            casted_args->network_handle->network_config->flags.if_sta_restarting = 0;
+            casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled = 1;
         }
         if((mqtt_bits & TIMER_MQTT_CONVEY_DATA) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         {
@@ -673,7 +770,7 @@ void NETWORK_mqtt_task(void* args)
             esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, convey_data_topic, data, data_len, 1, true);
             logs_post_log(casted_args, LOGS_MQTT_DATA_SENT);
         }
-        if((mqtt_bits & MQTT_SEND_LOGS) != 0)
+        if((mqtt_bits & MQTT_SEND_LOGS) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         {
             if(xSemaphoreTake(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore, portMAX_DELAY))
             {
@@ -685,6 +782,35 @@ void NETWORK_mqtt_task(void* args)
             }
             
             ESP_LOGI("SENT", "LOGS SENT VIA MQTT");
+        }
+
+        if((mqtt_bits & MQTT_RECEIVED_COMMAND) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
+        {
+            char* command_ptr = NULL;
+            if(xQueueReceive(casted_args->network_handle->network_mqtt_vars->mqtt_command_queue, &command_ptr, 10))
+            {
+                if(command_ptr != NULL)
+                {
+                    char partition[10];
+                    char assignment[10];
+                    int matched_symbs = sscanf(command_ptr, "bp -%9s --%9s", partition, assignment);
+                    if(matched_symbs == 2)
+                    {
+                        if(strcmp(partition, "ap") == 0)
+                        {
+                            if(strcmp(assignment, "off") == 0)
+                            {
+                                xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_AP_TURN_OFF);
+                            }
+                            else if(strcmp(assignment, "on") == 0)
+                            {
+                                xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_AP_TURN_ON);
+                            }
+                        }
+                    }
+                }
+                heap_caps_free(command_ptr);
+            }
         }
     }
     
@@ -874,30 +1000,96 @@ void session_close_handler(httpd_handle_t hd, int sockfd)
 
 void NETWORK_launch_http_server(ContextManager* context)
 {
-    httpd_config_t http_server_config = HTTPD_DEFAULT_CONFIG();
-    http_server_config.close_fn = session_close_handler;
-    http_server_config.core_id = 1;
-    httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
-    httpd_uri_t connection_uri = 
+    if(context->network_handle->server_config->http_server == NULL)
     {
-        .method = HTTP_GET,
-        .uri = "/connection",
-        .user_ctx = (void*)context,
-        .handler = connection_uri_handler,
-        .is_websocket = true
-    };
-    httpd_uri_t logs_display_uri = 
-    {
-        .method = HTTP_GET,
-        .uri = "/logs",
-        .user_ctx = (void*)context,
-        .handler = logs_display_uri_handler,
-        .is_websocket = true
-    };
-    
-    httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
-    httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
+        httpd_config_t http_server_config = HTTPD_DEFAULT_CONFIG();
+        http_server_config.close_fn = session_close_handler;
+        http_server_config.core_id = 1;
+        httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
+        httpd_uri_t connection_uri = 
+        {
+            .method = HTTP_GET,
+            .uri = "/connection",
+            .user_ctx = (void*)context,
+            .handler = connection_uri_handler,
+            .is_websocket = true
+        };
+        httpd_uri_t logs_display_uri = 
+        {
+            .method = HTTP_GET,
+            .uri = "/logs",
+            .user_ctx = (void*)context,
+            .handler = logs_display_uri_handler,
+            .is_websocket = true
+        };
+        
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
+    }
 }
+
+void NETWORK_ap_turn_on(ContextManager* context)
+{
+    wifi_config_t new_wifi_ap_config = 
+    {
+        .ap = 
+        {
+            .ssid = "BuildingPulse",
+            .channel = 1,
+            .pmf_cfg = 
+            {
+                .required = false
+            },
+            .authmode = WIFI_AUTH_OPEN,
+            .max_connection = 1
+        }
+    };
+    esp_wifi_set_config(WIFI_IF_AP, &new_wifi_ap_config);
+    NETWORK_launch_http_server(context);
+
+}
+
+void NETWORK_ap_turn_off(ContextManager* context)
+{
+    if(context->network_handle->server_config->http_server != NULL)
+    {
+        char stop_payload[] = "Cutting off server";
+        int sockfd = -1;
+        if(context->network_handle->server_config->cnct_sess_sockfd != -1)
+            sockfd = context->network_handle->server_config->cnct_sess_sockfd;
+
+        else if(context->network_handle->server_config->logs_sess_sockfd != -1)
+            sockfd = context->network_handle->server_config->logs_sess_sockfd;
+
+        if(sockfd != -1)
+        {
+            httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, sockfd);
+            if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+            {
+                httpd_ws_frame_t ws_packet;
+                ws_packet.len = sizeof(stop_payload);
+                ws_packet.type = HTTPD_WS_TYPE_TEXT;
+                ws_packet.payload = (uint8_t*)stop_payload;
+                httpd_ws_send_data(context->network_handle->server_config->http_server, sockfd, &ws_packet);
+            }
+            httpd_sess_trigger_close(context->network_handle->server_config->http_server, sockfd);
+        }
+        context->network_handle->server_config->cnct_sess_sockfd = -1;
+        context->network_handle->server_config->logs_sess_sockfd = -1;
+        httpd_stop(context->network_handle->server_config->http_server);
+        context->network_handle->server_config->http_server = NULL;
+    }
+    context->network_handle->server_config->if_turning_off = 1;
+    context->network_handle->network_config->flags.if_sta_restarting = 1;
+    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
+    xEventGroupSetBits(context->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_STOP_FOR_STA_RESTART);
+    esp_wifi_deauth_sta(0);
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_wifi_set_config(WIFI_MODE_STA, &context->network_handle->network_config->wifi_sta_config);
+    esp_wifi_start();
+}
+
 
 void NETWORK_operation_task(void* network_task_args)
 {
@@ -907,7 +1099,7 @@ void NETWORK_operation_task(void* network_task_args)
     while(1)
     {
         network_event_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, 
-            WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_START|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|WIFI_AP_START|HTTP_START_LOGS_SESSION, pdTRUE,  
+            WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_START|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON, pdTRUE,  
         pdFALSE, portMAX_DELAY);
 
        /*else if((network_event_bits & WIFI_INESTAB_CNCT) != 0 && reconnection == true)
@@ -919,28 +1111,40 @@ void NETWORK_operation_task(void* network_task_args)
 
         if((network_event_bits & WIFI_START) != 0)
         {
-            NETWORK_scan_net(casted_args->network_handle);
-            NETWORK_print_all_access_points(casted_args->network_handle);
+            //NETWORK_scan_net(casted_args->network_handle);
+            //NETWORK_print_all_access_points(casted_args->network_handle);
         }
         if((network_event_bits & WIFI_CONNECTED) != 0)
         {
-            xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
-            casted_args->network_handle->network_config->flags.is_connected = 1;
-            httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
-            xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_TASK_IN_PROCESS);
+            if(casted_args->network_handle->network_config->flags.if_sta_restarting == 0)
+            {
+                xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
+                casted_args->network_handle->network_config->flags.is_connected = 1;
+                httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
+                xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_TASK_IN_PROCESS);
+            }
+            
         }
         if((network_event_bits & WIFI_DISCONNECTED) != 0 && reconnection == true)
         {
             if(casted_args->network_handle->network_config->flags.wrong_pwd_entered == 1)
             {
                 httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
-                NETWORK_print_all_access_points(casted_args->network_handle);
+                //NETWORK_print_all_access_points(casted_args->network_handle);
                 httpd_queue_work(casted_args->network_handle->server_config->http_server, send_network_scan, (void*)casted_args->network_handle);
             }
         }
         if((network_event_bits & WIFI_AP_START) != 0)
         {
             NETWORK_launch_http_server(casted_args);
+        }
+        if((network_event_bits & WIFI_AP_TURN_OFF) != 0)
+        {
+            NETWORK_ap_turn_off(casted_args);
+        }
+        if((network_event_bits & WIFI_AP_TURN_ON) != 0)
+        {
+            NETWORK_ap_turn_on(casted_args);
         }
         if((network_event_bits & HTTP_ASK_TO_SCAN_NETWORK) != 0)
         {
@@ -964,6 +1168,7 @@ void NETWORK_operation_task(void* network_task_args)
     nvs_flash_deinit();
 }
 
+
 void context_NETWORK_init(ContextManager* context)
 {
     context->network_handle = (NETWORK_handle_t*)heap_caps_malloc(sizeof(NETWORK_handle_t), MALLOC_CAP_8BIT);
@@ -974,8 +1179,11 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_config->number_of_access_points = 0;
     context->network_handle->network_config->network_events = xEventGroupCreate();
     context->network_handle->server_config->sock_ctx = (char*)malloc(1024);
+    context->network_handle->server_config->http_server = NULL;
+    context->network_handle->server_config->if_turning_off = 0;
     context->network_handle->network_config->flags.is_connected = 0;
     context->network_handle->network_config->flags.wrong_pwd_entered = 0;
+    context->network_handle->network_config->flags.if_sta_restarting = 0;
     context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
     context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
     context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore = xSemaphoreCreateMutex();
@@ -1232,7 +1440,7 @@ void LOGS_task_func(void* args)
         {
             if(logs_mqtt_check_if_needed_to_send(casted_args))
             {
-                xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_SEND_LOGS);
+                xEventGroupSetBits(casted_args->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_SEND_LOGS);
                 ESP_LOGI("FULL", "SENDING LOGS TO MQTT CLIENT");
             }
             else
