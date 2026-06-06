@@ -46,6 +46,7 @@ typedef struct NETWORK_variables
     esp_event_handler_instance_t wifi_event_handler_instance;
     esp_event_handler_instance_t ip_event_handler_instance;
     wifi_config_t wifi_sta_config;
+    wifi_config_t wifi_ap_config;
     wifi_ap_record_t* all_access_points;
     int number_of_access_points;
     int connected_network_num;
@@ -557,6 +558,7 @@ void NETWORK_setup_wifi(ContextManager* context)
             .max_connection = 1
         }
     };
+    context->network_handle->network_config->wifi_ap_config = wifi_ap_config;
     esp_wifi_set_mode(WIFI_MODE_APSTA);
     esp_wifi_set_config(WIFI_IF_AP, &wifi_ap_config);
     
@@ -1030,22 +1032,15 @@ void NETWORK_launch_http_server(ContextManager* context)
 
 void NETWORK_ap_turn_on(ContextManager* context)
 {
-    wifi_config_t new_wifi_ap_config = 
-    {
-        .ap = 
-        {
-            .ssid = "BuildingPulse",
-            .channel = 1,
-            .pmf_cfg = 
-            {
-                .required = false
-            },
-            .authmode = WIFI_AUTH_OPEN,
-            .max_connection = 1
-        }
-    };
-    esp_wifi_set_config(WIFI_IF_AP, &new_wifi_ap_config);
-    NETWORK_launch_http_server(context);
+    context->network_handle->network_config->flags.if_sta_restarting = 1;
+    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
+    xEventGroupSetBits(context->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_STOP_FOR_STA_RESTART);
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
+    esp_wifi_set_config(WIFI_IF_STA, &context->network_handle->network_config->wifi_sta_config);
+    esp_wifi_set_config(WIFI_IF_AP, &context->network_handle->network_config->wifi_ap_config);
+    esp_wifi_start();
+    
 
 }
 
