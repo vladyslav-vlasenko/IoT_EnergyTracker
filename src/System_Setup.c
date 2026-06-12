@@ -14,6 +14,7 @@ typedef struct TIMER_variables
 {
     gptimer_handle_t data_convey_timer;
     gptimer_handle_t mqtt_logs_timer;
+    gptimer_handle_t wifi_reconnect_timer;
 } TIMER_variables;
 
 
@@ -50,7 +51,8 @@ typedef struct NETWORK_variables
     int number_of_access_points;
     int connected_network_num;
     EventGroupHandle_t network_events;
-    SemaphoreHandle_t wifi_error_semaphore; 
+    SemaphoreHandle_t wifi_error_semaphore;
+    SemaphoreHandle_t flags_semaphore; 
     int8_t wifi_error; //initialy equals -1, when sta is connected - it is set to 0.
     union
     {
@@ -59,6 +61,10 @@ typedef struct NETWORK_variables
         {
             uint8_t is_sta_connected : 1;
             uint8_t if_sta_restarting : 1;
+            uint8_t if_sta_soft_disconnect : 1;
+            uint8_t if_sta_rude_disconnect : 1;
+            uint8_t if_sta_switch_to_other_network : 1;
+            uint8_t if_ap_is_on : 1;
         };
     } flags;
 } NETWORK_variables;
@@ -122,6 +128,7 @@ typedef enum network_event_t
     WIFI_AP_TURN_OFF = BIT8,
     WIFI_AP_TURN_ON = BIT9,
     WIFI_SOFT_DISCONNECTION = BIT10,
+    WIFI_STA_RECONNECT = BIT11,
     //Events regarding HTTP server
     HTTP_ASK_TO_SCAN_NETWORK = BIT4,
     HTTP_GOT_WIFI_CREDENTIALS = BIT5,
@@ -136,7 +143,6 @@ typedef enum network_event_t
     MQTT_RECEIVED_COMMAND = BIT6,
     MQTT_BROKER_RECONNECT = BIT7,
     MQTT_STOP_FOR_STA_RESTART = BIT8,
-    MQTT_PROCEED = BIT9,
     MQTT_STOP_DUE_TO_STA_DISCONNECT = BIT10
 
 } network_event_t;
@@ -163,6 +169,7 @@ typedef enum logs_event_t
     LOGS_MQTT_SUBSCRIBED = BIT19,
     LOGS_WIFI_CLIENT_CONNECTED_TO_ACCESS_POINT = BIT20,
     LOGS_WIFI_CLIENT_DISCONNECTED_TO_ACCESS_POINT = BIT21,
+    LOGS_WIFI_TRY_TO_RECONNECT = BIT22,
     //LED sensor logs
     LOGS_LED_IS_ON = BIT6,
     LOGS_LED_IS_OFF = BIT7,
@@ -287,6 +294,24 @@ bool IRAM_ATTR mqtt_logs_timer_callback(gptimer_handle_t timer, const gptimer_al
     return if_high_prior_task;
 }
 
+bool IRAM_ATTR wifi_reconnect_timer_callback(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_ctx)
+{
+    ContextManager* context = (ContextManager*)user_ctx;
+    BaseType_t if_high_prior_task = pdFALSE;
+    BaseType_t simple = pdFALSE;
+    if(xSemaphoreTakeFromISR(context->network_handle->network_config->flags_semaphore, &simple))
+    {
+        if(context->network_handle->network_config->flags.if_sta_rude_disconnect == 1)
+        {
+            xSemaphoreGiveFromISR(context->network_handle->network_config->flags_semaphore, &simple);
+            xEventGroupSetBitsFromISR(context->network_handle->network_config->network_events, WIFI_STA_RECONNECT, &if_high_prior_task);
+        }
+        
+    }
+    
+    return if_high_prior_task;
+}
+
 void TIMER_create(ContextManager* context)
 {
     
@@ -303,8 +328,15 @@ void TIMER_create(ContextManager* context)
         .on_alarm = mqtt_logs_alarm_cb_cfg
     };
     gptimer_register_event_callbacks(context->timer_handle->convey_timer_vars->mqtt_logs_timer, &mqtt_logs_cbs, (void*)context);
+    gptimer_alarm_cb_t wifi_reconnect_cb_cfg = wifi_reconnect_timer_callback;
+    gptimer_event_callbacks_t wifi_reconnect_cbs = 
+    {
+        .on_alarm = wifi_reconnect_cb_cfg
+    };
+    gptimer_register_event_callbacks(context->timer_handle->convey_timer_vars->wifi_reconnect_timer, &wifi_reconnect_cbs, (void*)context);
     ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->data_convey_timer));
     ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->mqtt_logs_timer));
+    ESP_ERROR_CHECK(gptimer_enable(context->timer_handle->convey_timer_vars->wifi_reconnect_timer));
     ESP_ERROR_CHECK(gptimer_start(context->timer_handle->convey_timer_vars->data_convey_timer));
 }
 
@@ -352,6 +384,7 @@ void context_TIMER_init(ContextManager* context)
     };
     ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->data_convey_timer));
     ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->mqtt_logs_timer));
+    ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &context->timer_handle->convey_timer_vars->wifi_reconnect_timer));
     gptimer_alarm_config_t data_convey_alarm_config = 
     {
         .alarm_count = 20 * 1000000,
@@ -366,6 +399,13 @@ void context_TIMER_init(ContextManager* context)
         .reload_count = 0
     };
     gptimer_set_alarm_action(context->timer_handle->convey_timer_vars->mqtt_logs_timer, &mqtt_logs_alarm_config);
+    gptimer_alarm_config_t wifi_reconnect_alarm_config = 
+    {
+        .alarm_count = 60 * 1000000,
+        .flags.auto_reload_on_alarm = 1,
+        .reload_count = 0
+    };
+    gptimer_set_alarm_action(context->timer_handle->convey_timer_vars->wifi_reconnect_timer, &wifi_reconnect_alarm_config);
 }
 
 void TIMER_start(ContextManager* context)
@@ -469,6 +509,32 @@ void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle);
 void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, wifi_ap_record_t* access_point, char* password);
 void NETWORK_choose_access_point(ContextManager* network_task_args);
 
+void mqtt_stop(ContextManager* context)
+{
+    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
+    gptimer_stop(context->timer_handle->convey_timer_vars->mqtt_logs_timer);
+    esp_mqtt_client_stop(context->network_handle->network_mqtt_vars->mqtt_client);
+}
+
+void mqtt_start(ContextManager* context)
+{
+    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 1;
+    esp_mqtt_client_start(context->network_handle->network_mqtt_vars->mqtt_client);
+    gptimer_start(context->timer_handle->convey_timer_vars->mqtt_logs_timer);
+}
+
+void mqtt_proceed(ContextManager* context)
+{
+    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+    {
+        if(context->network_handle->network_config->flags.is_sta_connected == 1)
+        {
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+            mqtt_start(context);
+        }
+    }
+        
+}
 
 void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
@@ -477,37 +543,47 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
     {
         if(event_id == WIFI_EVENT_STA_START)
         {
-            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
-                esp_wifi_connect();
-            else
-                xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_START);
-            logs_post_log(casted_handler_arg, LOGS_WIFI_STATION_LAUNCHED);
+            if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+            {
+                if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
+                {
+                    xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+                    esp_wifi_connect();
+                }
+                    
+                else
+                {
+                    xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+                    ESP_LOGI("STARTED", "WIFI STA");
+                    xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_START);
+                }
+                    
+                logs_post_log(casted_handler_arg, LOGS_WIFI_STATION_LAUNCHED);
+            }
+            
         }
         if(event_id == WIFI_EVENT_STA_STOP)
         {
-            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
-            {
-                
-            }
         }
         else if(event_id == WIFI_EVENT_STA_DISCONNECTED)
         {
             wifi_event_sta_disconnected_t* casted_event_data = (wifi_event_sta_disconnected_t*)event_data;
             if(casted_event_data->reason != 0)
             {
-                casted_handler_arg->network_handle->network_config->flags.is_sta_connected = 0;
-                if(casted_handler_arg->network_handle->mqtt_task != NULL)
+                if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+                {
+                    casted_handler_arg->network_handle->network_config->flags.is_sta_connected = 0;
+                    xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+                }
+                
+                eTaskState mqtt_task_state = eTaskGetState(casted_handler_arg->network_handle->mqtt_task);
+                if(mqtt_task_state != eInvalid && mqtt_task_state != NULL)
                 {
                     if(casted_handler_arg->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
                     {
-                        eTaskState mqtt_task_state = eTaskGetState(casted_handler_arg->network_handle->mqtt_task);
-                        casted_handler_arg->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
-                        esp_mqtt_client_stop(casted_handler_arg->network_handle->network_mqtt_vars->mqtt_client);
-                        if(mqtt_task_state == eRunning)
-                        {
-                            vTaskSuspend(casted_handler_arg->network_handle->mqtt_task);
-                        }
-                        esp_wifi_disconnect();
+                        
+                        mqtt_stop(casted_handler_arg);
+                        vTaskSuspend(casted_handler_arg->network_handle->mqtt_task);
                     }
                     
                 }
@@ -532,6 +608,7 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
         }
         else if(event_id == WIFI_EVENT_AP_STOP)
         {
+            
             logs_post_log(casted_handler_arg, LOGS_WIFI_ACCESS_POINT_STOPPED);
         }
     }
@@ -539,16 +616,8 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
     {
         if(event_id == IP_EVENT_STA_GOT_IP)
         {
-            if(casted_handler_arg->network_handle->network_config->flags.if_sta_restarting == 1)
-            {
-                xEventGroupSetBits(casted_handler_arg->network_handle->network_mqtt_vars->mqtt_event_group, MQTT_PROCEED);
-                vTaskResume(casted_handler_arg->network_handle->mqtt_task);
-            }
-            else
-            {
-                ip_event_got_ip_t* casted_event_data = (ip_event_got_ip_t*)event_data;
-                xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_CONNECTED);
-            }
+            ip_event_got_ip_t* casted_event_data = (ip_event_got_ip_t*)event_data;
+            xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_CONNECTED);
             logs_post_log(casted_handler_arg, LOGS_WIFI_STATION_CONNECTION_COMPLETED);
         }
     }
@@ -556,10 +625,20 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
     {
         if(event_id == HTTP_SERVER_EVENT_START)
         {
+            if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_handler_arg->network_handle->network_config->flags.if_ap_is_on = 1;
+                xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+            }
             logs_post_log(casted_handler_arg, LOGS_HTTP_SERVER_STARTED);
         }
         if(event_id == HTTP_SERVER_EVENT_STOP)
         {
+            if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_handler_arg->network_handle->network_config->flags.if_ap_is_on = 0;
+                xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+            }
             logs_post_log(casted_handler_arg, LOGS_HTTP_SERVER_STOPPED);
         }
     }
@@ -696,21 +775,28 @@ void mqtt_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
     if(event_id == MQTT_EVENT_DISCONNECTED)
     {
         esp_mqtt_event_t* casted_event_data = (esp_mqtt_event_t*)event_data;
-        if(casted_args->network_handle->network_config->flags.is_sta_connected == 1)
+        if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
         {
-            if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT)
+            if(casted_args->network_handle->network_config->flags.is_sta_connected == 1)
             {
-                logs_post_log(casted_args, LOGS_MQTT_DISCONNECTED_DUE_TO_TLS);
+                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT)
+                {
+                    logs_post_log(casted_args, LOGS_MQTT_DISCONNECTED_DUE_TO_TLS);
+                }
+                else if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
+                {
+                    logs_post_log(casted_args, LOGS_MQTT_DISCONNECTED_DUE_TO_CONNECTION_REFUSE);
+                }
+                else if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED)
+                {
+                    logs_post_log(casted_args, LOGS_MQTT_CANT_SUBSCRIBE);
+                }
             }
-            else if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
-            {
-                logs_post_log(casted_args, LOGS_MQTT_DISCONNECTED_DUE_TO_CONNECTION_REFUSE);
-            }
-            else if(casted_event_data->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED)
-            {
-                logs_post_log(casted_args, LOGS_MQTT_CANT_SUBSCRIBE);
-            }
+            else 
+                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
         }
+        
     }
 
     
@@ -796,12 +882,7 @@ void NETWORK_mqtt_task(void* args)
             }
         }
 
-        if((mqtt_bits & MQTT_PROCEED) != 0 && (casted_args->network_handle->network_config->flags.if_sta_restarting == 1 || casted_args->network_handle->network_config->flags.is_sta_connected == 1))
-        {
-            esp_mqtt_client_start(casted_args->network_handle->network_mqtt_vars->mqtt_client);
-            casted_args->network_handle->network_config->flags.if_sta_restarting = 0;
-            casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled = 1;
-        }
+        
         if((mqtt_bits & TIMER_MQTT_CONVEY_DATA) != 0 && casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
         {
             ESP_LOGI("MESSAGE", "DATA SENT");
@@ -859,14 +940,36 @@ void NETWORK_mqtt_task(void* args)
 
 void NETWORK_connect_to_chosen_access_point(ContextManager* context)
 {
-    char num_str[64] = {0};
-    char pwd_str[64] = {0};
-    sscanf(context->network_handle->server_config->sock_ctx, "connect %63[^:]:%63s", num_str, pwd_str);
-    int network_num = atoi(num_str);
-    context->network_handle->network_config->connected_network_num = network_num;
-    ESP_LOGI("MESSAGE", "Connection to network %s. Password: %s", context->network_handle->network_config->all_access_points[network_num-1].ssid, pwd_str);
-    NETWORK_config_wifi_station(context->network_handle, &context->network_handle->network_config->all_access_points[network_num-1], pwd_str);
-    ESP_ERROR_CHECK(esp_wifi_connect());
+    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+    {
+        if(context->network_handle->network_config->flags.is_sta_connected == 1 && context->network_handle->network_config->flags.if_sta_switch_to_other_network == 0)
+        {
+            context->network_handle->network_config->flags.if_sta_switch_to_other_network = 1;
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+            mqtt_stop(context);
+            if(context->network_handle->mqtt_task != NULL)
+            {
+                vTaskSuspend(context->network_handle->mqtt_task);
+            }
+            esp_wifi_disconnect();
+        }
+        else if(context->network_handle->network_config->flags.is_sta_connected == 0)
+        {
+            
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+            char num_str[64] = {0};
+            char pwd_str[64] = {0};
+            sscanf(context->network_handle->server_config->sock_ctx, "connect %63[^:]:%63s", num_str, pwd_str);
+            int network_num = atoi(num_str);
+            context->network_handle->network_config->connected_network_num = network_num;
+            ESP_LOGI("MESSAGE", "Connection to network %s. Password: %s", context->network_handle->network_config->all_access_points[network_num-1].ssid, pwd_str);
+            NETWORK_config_wifi_station(context->network_handle, &context->network_handle->network_config->all_access_points[network_num-1], pwd_str);
+            ESP_ERROR_CHECK(esp_wifi_connect());
+        }
+        else
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+    }
+    
 }
 
 //tampered function for freeing session context data
@@ -950,11 +1053,12 @@ void reply_network_connection(void* args)
         {
             httpd_ws_frame_t reply_packet;
             reply_packet.type = HTTPD_WS_TYPE_TEXT;
-            if(casted_args->network_config->flags.is_sta_connected == 1 && xSemaphoreTake(casted_args->network_config->wifi_error_semaphore, 10))
+            if(xSemaphoreTake(casted_args->network_config->flags_semaphore, 10) && xSemaphoreTake(casted_args->network_config->wifi_error_semaphore, 10))
             {
-                if(casted_args->network_config->wifi_error == 0)
+                if(casted_args->network_config->wifi_error == 0 && casted_args->network_config->flags.is_sta_connected == 1)
                 {
-                    casted_args->network_config->wifi_error = -1;
+                    xSemaphoreGive(casted_args->network_config->flags_semaphore);
+                     casted_args->network_config->wifi_error = -1;
                     xSemaphoreGive(casted_args->network_config->wifi_error_semaphore);
                     char reply_buf[256];
                     esp_netif_ip_info_t ip_info;
@@ -964,42 +1068,43 @@ void reply_network_connection(void* args)
                     reply_packet.payload = (uint8_t*)reply_buf;
                     httpd_ws_send_frame_async(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd, &reply_packet);
                 }
-                
-            }
-            else //if(xSemaphoreTake(casted_args->network_config->wifi_error_semaphore, portMAX_DELAY))
-            {
-                uint8_t error = casted_args->network_config->wifi_error;
-                //xSemaphoreGive(casted_args->network_config->wifi_error_semaphore);
-                char reply_buf[64];
-                int reply_packet_len = 0;
-                if(error == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
-                    reply_packet_len = sprintf(reply_buf, "Wrong password was entered");
-                else if(error == WIFI_REASON_AUTH_LEAVE || error == WIFI_REASON_ASSOC_LEAVE || error == WIFI_REASON_STA_LEAVING)
-                {
-                    reply_packet_len = sprintf(reply_buf, "Voluntary disconnect completed");
-                }
-                else if(error == WIFI_REASON_ASSOC_TOOMANY)
-                    reply_packet_len = sprintf(reply_buf, "AP's client limit exceeded");
-                
-                else if(error == WIFI_REASON_AUTH_EXPIRE)
-                    reply_packet_len = sprintf(reply_buf, "Authentication timeout");
-                
-                else if(error == WIFI_REASON_NO_AP_FOUND)
-                    reply_packet_len = sprintf(reply_buf, "No such access point was found");
-                
-                else if(error == WIFI_REASON_CONNECTION_FAIL)
-                    reply_packet_len = sprintf(reply_buf, "Connection failed");
-                
                 else
-                    reply_packet_len = sprintf(reply_buf, "Error occured : %d", error);
-                reply_packet.len = reply_packet_len;
-                reply_packet.payload = (uint8_t*)reply_buf;
-                httpd_ws_send_frame_async(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd, &reply_packet);
+                {
+                    xSemaphoreGive(casted_args->network_config->flags_semaphore);
+                    uint8_t error = casted_args->network_config->wifi_error;
+                    xSemaphoreGive(casted_args->network_config->wifi_error_semaphore);
+                    char reply_buf[64];
+                    int reply_packet_len = 0;
+                    if(error == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
+                        reply_packet_len = sprintf(reply_buf, "Wrong password was entered");
+                    else if(error == WIFI_REASON_AUTH_LEAVE || error == WIFI_REASON_ASSOC_LEAVE || error == WIFI_REASON_STA_LEAVING)
+                    {
+                        reply_packet_len = sprintf(reply_buf, "Voluntary disconnect completed");
+                    }
+                    else if(error == WIFI_REASON_ASSOC_TOOMANY)
+                        reply_packet_len = sprintf(reply_buf, "AP's client limit exceeded");
+                    
+                    else if(error == WIFI_REASON_AUTH_EXPIRE)
+                        reply_packet_len = sprintf(reply_buf, "Authentication timeout");
+                    
+                    else if(error == WIFI_REASON_NO_AP_FOUND)
+                        reply_packet_len = sprintf(reply_buf, "No such access point was found");
+                    
+                    else if(error == WIFI_REASON_CONNECTION_FAIL)
+                        reply_packet_len = sprintf(reply_buf, "Connection failed");
+                    
+                    else
+                        reply_packet_len = sprintf(reply_buf, "Error occured : %d", error);
+                    reply_packet.len = reply_packet_len;
+                    reply_packet.payload = (uint8_t*)reply_buf;
+                    httpd_ws_send_frame_async(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd, &reply_packet);
+                }
+                
             }
-            
+
         }
+            
     }
-    
     
 }
 
@@ -1108,59 +1213,80 @@ void NETWORK_launch_http_server(ContextManager* context)
 
 void NETWORK_ap_turn_on(ContextManager* context)
 {
-    context->network_handle->network_config->flags.if_sta_restarting = 1;
-    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
-    esp_mqtt_client_stop(context->network_handle->network_mqtt_vars->mqtt_client);
-    vTaskSuspend(context->network_handle->mqtt_task);
-    esp_wifi_stop();
-    esp_wifi_set_mode(WIFI_MODE_APSTA);
-    esp_wifi_set_config(WIFI_IF_STA, &context->network_handle->network_config->wifi_sta_config);
-    esp_wifi_set_config(WIFI_IF_AP, &context->network_handle->network_config->wifi_ap_config);
-    esp_wifi_start();
+    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+    {
+        if(context->network_handle->network_config->flags.if_ap_is_on == 0)
+        {
+            context->network_handle->network_config->flags.if_sta_restarting = 1;
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+            mqtt_stop(context);
+            vTaskSuspend(context->network_handle->mqtt_task);
+            esp_wifi_stop();
+            esp_wifi_set_mode(WIFI_MODE_APSTA);
+            esp_wifi_set_config(WIFI_IF_STA, &context->network_handle->network_config->wifi_sta_config);
+            esp_wifi_set_config(WIFI_IF_AP, &context->network_handle->network_config->wifi_ap_config);
+            esp_wifi_start();
+        }
+        else
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+    }
+    
+   
     
 
 }
 
 void NETWORK_ap_turn_off(ContextManager* context)
 {
-    if(context->network_handle->server_config->http_server != NULL)
+    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
     {
-        char stop_payload[] = "Cutting off server";
-        int sockfd = -1;
-        if(context->network_handle->server_config->cnct_sess_sockfd != -1)
-            sockfd = context->network_handle->server_config->cnct_sess_sockfd;
-
-        else if(context->network_handle->server_config->logs_sess_sockfd != -1)
-            sockfd = context->network_handle->server_config->logs_sess_sockfd;
-
-        if(sockfd != -1)
+        if(context->network_handle->network_config->flags.if_ap_is_on == 1)
         {
-            httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, sockfd);
-            if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+            context->network_handle->network_config->flags.if_sta_restarting = 1;
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+            if(context->network_handle->server_config->http_server != NULL)
             {
-                httpd_ws_frame_t ws_packet;
-                ws_packet.len = sizeof(stop_payload);
-                ws_packet.type = HTTPD_WS_TYPE_TEXT;
-                ws_packet.payload = (uint8_t*)stop_payload;
-                httpd_ws_send_data(context->network_handle->server_config->http_server, sockfd, &ws_packet);
+                char stop_payload[] = "Cutting off server";
+                int sockfd = -1;
+                if(context->network_handle->server_config->cnct_sess_sockfd != -1)
+                    sockfd = context->network_handle->server_config->cnct_sess_sockfd;
+
+                else if(context->network_handle->server_config->logs_sess_sockfd != -1)
+                    sockfd = context->network_handle->server_config->logs_sess_sockfd;
+
+                if(sockfd != -1)
+                {
+                    httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, sockfd);
+                    if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+                    {
+                        httpd_ws_frame_t ws_packet;
+                        ws_packet.len = sizeof(stop_payload);
+                        ws_packet.type = HTTPD_WS_TYPE_TEXT;
+                        ws_packet.payload = (uint8_t*)stop_payload;
+                        httpd_ws_send_data(context->network_handle->server_config->http_server, sockfd, &ws_packet);
+                    }
+                    httpd_sess_trigger_close(context->network_handle->server_config->http_server, sockfd);
+                }
+                context->network_handle->server_config->cnct_sess_sockfd = -1;
+                context->network_handle->server_config->logs_sess_sockfd = -1;
+                httpd_stop(context->network_handle->server_config->http_server);
+                context->network_handle->server_config->http_server = NULL;
             }
-            httpd_sess_trigger_close(context->network_handle->server_config->http_server, sockfd);
+            context->network_handle->server_config->if_turning_off = 1;
+            ESP_LOGI("MESSAGE", "TURNING OFF AP");
+            mqtt_stop(context);
+            vTaskSuspend(context->network_handle->mqtt_task);
+            esp_wifi_deauth_sta(0);
+            esp_wifi_stop();
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            esp_wifi_set_config(WIFI_MODE_STA, &context->network_handle->network_config->wifi_sta_config);
+            esp_wifi_start();
         }
-        context->network_handle->server_config->cnct_sess_sockfd = -1;
-        context->network_handle->server_config->logs_sess_sockfd = -1;
-        httpd_stop(context->network_handle->server_config->http_server);
-        context->network_handle->server_config->http_server = NULL;
+        else
+            xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
     }
-    context->network_handle->server_config->if_turning_off = 1;
-    context->network_handle->network_config->flags.if_sta_restarting = 1;
-    context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
-    esp_mqtt_client_stop(context->network_handle->network_mqtt_vars->mqtt_client);
-    vTaskSuspend(context->network_handle->mqtt_task);
-    esp_wifi_deauth_sta(0);
-    esp_wifi_stop();
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_wifi_set_config(WIFI_MODE_STA, &context->network_handle->network_config->wifi_sta_config);
-    esp_wifi_start();
+        
+    
 }
 
 
@@ -1173,7 +1299,8 @@ void NETWORK_operation_task(void* network_task_args)
     {
         network_event_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, 
             WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_START|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|
-            WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON|WIFI_SOFT_DISCONNECTION, pdTRUE,  
+            WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON|WIFI_SOFT_DISCONNECTION|
+            WIFI_STA_RECONNECT, pdTRUE,  
         pdFALSE, portMAX_DELAY);
 
        /*else if((network_event_bits & WIFI_INESTAB_CNCT) != 0 && reconnection == true)
@@ -1190,35 +1317,132 @@ void NETWORK_operation_task(void* network_task_args)
         }
         if((network_event_bits & WIFI_CONNECTED) != 0)
         {
-            if(casted_args->network_handle->network_config->flags.if_sta_restarting == 0)
+            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
             {
                 casted_args->network_handle->network_config->flags.is_sta_connected = 1;
-                if(xSemaphoreTake(casted_args->network_handle->network_config->wifi_error_semaphore, 10))
+                casted_args->network_handle->network_config->flags.if_sta_soft_disconnect = 0;
+                if(casted_args->network_handle->network_config->flags.if_sta_rude_disconnect == 1)
                 {
-                    casted_args->network_handle->network_config->wifi_error = 0;
-                    xSemaphoreGive(casted_args->network_handle->network_config->wifi_error_semaphore);
+                    casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 0;
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    num_connection_retries = 0;
+                    gptimer_stop(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
+                    gptimer_set_raw_count(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer, 0);
+                    vTaskResume(casted_args->network_handle->mqtt_task);
+                    mqtt_proceed(casted_args);
                 }
-                xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
-                httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
-                //xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_TASK_IN_PROCESS);
+                else
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                ESP_LOGI("DOING THIS", "HELLO");
             }
+            if(xSemaphoreTake(casted_args->network_handle->network_config->wifi_error_semaphore, 10))
+            {
+                casted_args->network_handle->network_config->wifi_error = 0;
+                xSemaphoreGive(casted_args->network_handle->network_config->wifi_error_semaphore);
+            }
+            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
+            {
+                if(casted_args->network_handle->network_config->flags.if_sta_restarting == 0 &&
+                   casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 0)
+                {
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    if(casted_args->network_handle->mqtt_task == NULL)
+                        xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
+                    else
+                    {
+                        vTaskResume(casted_args->network_handle->mqtt_task);
+                        mqtt_proceed(casted_args);
+                    }
+                    ESP_LOGI("CONNECTING", "CONNECTING ....");
+                    //xEventGroupSetBits(casted_args->network_handle->network_config->network_events, MQTT_TASK_IN_PROCESS);
+                }
+
+                else if(casted_args->network_handle->network_config->flags.if_sta_restarting == 1)
+                {
+                    casted_args->network_handle->network_config->flags.if_sta_restarting = 0;
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    vTaskResume(casted_args->network_handle->mqtt_task);
+                    mqtt_proceed(casted_args);
+                    ESP_LOGI("RESTARTING", "RESTARTING ....");
+                }
+                else if(casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 1)
+                {
+                    casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network = 0;
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    vTaskResume(casted_args->network_handle->mqtt_task);
+                    mqtt_proceed(casted_args);
+                    ESP_LOGI("SWITCHING", "SWITCHING ....");
+                }
+                else
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                
+            }
+            ESP_LOGI("ERROR", "AFTER SEMAPHORE");
+            httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
             
         }
         if((network_event_bits & WIFI_SOFT_DISCONNECTION) != 0)
         {
+            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_args->network_handle->network_config->flags.if_sta_soft_disconnect = 1;
+                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+            }
+            
             if(casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled == 1)
             {
-                casted_args->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
-                esp_mqtt_client_stop(casted_args->network_handle->network_mqtt_vars->mqtt_client);
-                esp_wifi_disconnect();
+                mqtt_stop(casted_args);
                 vTaskSuspend(casted_args->network_handle->mqtt_task);
+                esp_wifi_disconnect();
             }
             else
                 esp_wifi_disconnect();
             
         }
+        if((network_event_bits & WIFI_STA_RECONNECT) != 0)
+        {
+            if(num_connection_retries <= MAX_WIFI_RECONNECTION_NUM)
+            {
+                esp_wifi_connect();
+                num_connection_retries++;
+                logs_post_log(casted_args, LOGS_WIFI_TRY_TO_RECONNECT);
+            }   
+            else
+            {
+                gptimer_stop(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
+                gptimer_set_raw_count(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer, 0);
+            }
+            
+        }
         if((network_event_bits & WIFI_DISCONNECTED) != 0)
         {
+            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
+            {
+                if(casted_args->network_handle->network_config->flags.if_sta_soft_disconnect == 0 && 
+                    casted_args->network_handle->network_config->flags.if_sta_restarting == 0 &&
+                    casted_args->network_handle->network_config->flags.if_sta_rude_disconnect == 0 &&
+                    casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 0)
+                {
+                    casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 1;
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    esp_wifi_connect();
+                    logs_post_log(casted_args, LOGS_WIFI_TRY_TO_RECONNECT);
+                }
+                else if(casted_args->network_handle->network_config->flags.if_sta_rude_disconnect == 1)
+                {
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    gptimer_start(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
+                    NETWORK_ap_turn_on(casted_args); 
+                }
+                else if(casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 1)
+                {
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    NETWORK_connect_to_chosen_access_point(casted_args);
+                }
+                else
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                      
+            }
             httpd_queue_work(casted_args->network_handle->server_config->http_server, reply_network_connection, casted_args->network_handle);
         }
         if((network_event_bits & WIFI_AP_START) != 0)
@@ -1270,6 +1494,9 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->server_config->if_turning_off = 0;
     context->network_handle->network_config->wifi_error = -1;
     context->network_handle->network_config->wifi_error_semaphore = xSemaphoreCreateMutex();
+    context->network_handle->network_config->flags_semaphore = xSemaphoreCreateBinary();
+    if(context->network_handle->network_config->flags_semaphore != NULL)
+        xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
     memset(&context->network_handle->network_config->flags, 0, sizeof(context->network_handle->network_config->flags));
     context->network_handle->network_mqtt_vars->mqtt_convey_enabled = 0;
     context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
@@ -1319,6 +1546,8 @@ void logs_put_in_respect_to_code(ContextManager* context, char* code)
         ESP_LOGI("SMART LOG", "MQTT data is sent");
     else if(strcmp(code, "n17/") == 0)
         ESP_LOGI("SMART LOG", "MQTT subsribed the topic");
+    else if(strcmp(code, "n18/") == 0)
+        ESP_LOGI("SMART LOG", "WiFi STA try to reconnect to assigned network");
 
     else if(strcmp(code, "l01/") == 0)
         ESP_LOGI("SMART LOG", "LED is ON, size now: %d", strlen(context->logs_handle->logs_vars->console_cursor));
@@ -1508,6 +1737,13 @@ void logs_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
             xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
         }
 
+        else if(event_id == LOGS_WIFI_TRY_TO_RECONNECT)
+        {
+            strcat(casted_user_args->logs_handle->logs_vars->logs, "n18/");
+            casted_user_args->logs_handle->logs_vars->number_of_logs++;
+            xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
+        }
+
         else if(event_id == LOGS_LED_IS_ON)
         {
             strcat(casted_user_args->logs_handle->logs_vars->logs, "l01/\0");
@@ -1520,6 +1756,7 @@ void logs_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
             casted_user_args->logs_handle->logs_vars->number_of_logs++;
             xEventGroupSetBits(casted_user_args->logs_handle->logs_vars->logs_event_group, LOGS_NEW_LOG);
         }
+        
         xSemaphoreGive(casted_user_args->logs_handle->logs_vars->logs_semaphore);
     }
     
@@ -1538,7 +1775,7 @@ void shift_logs_buffer(LOGS_handle_t* logs_handle)
         size_t remaining_len = strlen(cursor);
         memmove(logs_handle->logs_vars->logs, cursor, remaining_len+1);
         if(logs_handle->logs_vars->console_cursor - logs_handle->logs_vars->logs > encompased_size)
-            logs_handle->logs_vars->console_cursor -= encompased_size+4;
+            logs_handle->logs_vars->console_cursor -= encompased_size;
         else
             logs_handle->logs_vars->console_cursor = logs_handle->logs_vars->logs;
         if(logs_handle->logs_vars->ws_cursor - logs_handle->logs_vars->logs > encompased_size)
@@ -1575,10 +1812,15 @@ BaseType_t logs_mqtt_check_if_needed_to_send(ContextManager* context)
             message[spaned_size] = '\0';
             if(strcmp(message, "l01/")!=0 && strcmp(message, "l02/")!=0)
             {
+                if(strlen(context->network_handle->network_mqtt_vars->text_buffer) > 800)
+                {
+                    context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
+                }
                 strcat(context->network_handle->network_mqtt_vars->text_buffer, message);
             }
             cursor = delimiter+1;
             ESP_LOGI("MQTT", "%s", message);
+            heap_caps_free(message);
         }
         context->logs_handle->logs_vars->mqtt_cursor = cursor;
         xSemaphoreGive(context->logs_handle->logs_vars->logs_semaphore);
@@ -1587,6 +1829,7 @@ BaseType_t logs_mqtt_check_if_needed_to_send(ContextManager* context)
             xSemaphoreGive(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
             return pdFALSE;
         }
+        
         xSemaphoreGive(context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
         return pdTRUE;
     }
@@ -1631,10 +1874,16 @@ void LOGS_task_func(void* args)
                 ESP_LOGI("EMPTY", "LOGS TO MQTT CLIENT EMPTY");
             }
         }
-        if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
+        if(xSemaphoreTake(casted_args->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
         {
-            shift_logs_buffer(casted_args->logs_handle);
-            ESP_LOGI("MESSAGE", "LOGS BUFFER SHIFTED. Current size: %d", strlen(casted_args->logs_handle->logs_vars->logs));
+            if(strlen(casted_args->logs_handle->logs_vars->logs) > MAX_LOG_BUFFER_SIZE)
+            {
+                xSemaphoreGive(casted_args->logs_handle->logs_vars->logs_semaphore);
+                shift_logs_buffer(casted_args->logs_handle);
+                ESP_LOGI("MESSAGE", "LOGS BUFFER SHIFTED. Current size: %d", strlen(casted_args->logs_handle->logs_vars->logs));
+            }
+            else
+                xSemaphoreGive(casted_args->logs_handle->logs_vars->logs_semaphore);
         }
     }
 }
