@@ -55,6 +55,7 @@ typedef struct NETWORK_handle_t
     struct NETWORK_mqtt_variables* network_mqtt_vars;
     TaskHandle_t network_task;
     TaskHandle_t mqtt_task;
+    TaskHandle_t dns_task;
 } NETWORK_handle_t;
 
 typedef struct TIMER_handle_t

@@ -1,4 +1,5 @@
 #include "System_Setup.h"
+#include "index_html.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,6 +75,7 @@ typedef struct SERVER_variables
     httpd_handle_t http_server;
     esp_event_handler_instance_t http_event_handler_instance;
     httpd_req_t* session_recv;
+    int dns_socket;
     esp_ip4_addr_t host_ip_addr;
     esp_ip4_addr_t client_ip_addr;
     uint8_t if_turning_off : 1;
@@ -134,6 +136,8 @@ typedef enum network_event_t
     HTTP_GOT_WIFI_CREDENTIALS = BIT5,
     HTTP_START_LOGS_SESSION = BIT6,
     HTTP_SERVER_LAUNCHED = BIT7,
+    HTTP_SERVER_NEW_CLIENT = BIT12,
+    HTTP_SERVER_CLIENT_DISCONNECTED = BIT13,
     //Events regarding MQTT transfer
     TIMER_MQTT_CONVEY_DATA = BIT1,
     MQTT_TASK_IN_PROCESS = BIT2,
@@ -508,6 +512,7 @@ void NETWORK_scan_net(NETWORK_handle_t* network_handle);
 void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle);
 void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, wifi_ap_record_t* access_point, char* password);
 void NETWORK_choose_access_point(ContextManager* network_task_args);
+void NETWORK_DNS_task(void*);
 
 void mqtt_stop(ContextManager* context)
 {
@@ -534,6 +539,33 @@ void mqtt_proceed(ContextManager* context)
         }
     }
         
+}
+
+void setup_dns_socket(ContextManager* context)
+{
+    context->network_handle->server_config->dns_socket = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in my_sockaddr = 
+    {
+        .sin_family = AF_INET,
+        .sin_port = htons(53),
+        .sin_addr.s_addr = htonl(INADDR_ANY)
+    };
+    int optval = 1;
+    setsockopt(context->network_handle->server_config->dns_socket, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
+    bind(context->network_handle->server_config->dns_socket, (struct sockaddr*)&my_sockaddr, sizeof(my_sockaddr));
+    if(context->network_handle->dns_task == NULL)
+        xTaskCreatePinnedToCore(NETWORK_DNS_task, "DNS_task", 4096, (void*)context, 9, &context->network_handle->dns_task, 1);
+    
+}
+
+void close_dns_socket(ContextManager* context)
+{
+    if(context->network_handle->server_config->dns_socket != -1)
+    {
+
+        closesocket(context->network_handle->server_config->dns_socket);
+        context->network_handle->server_config->dns_socket = -1;
+    }
 }
 
 void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
@@ -603,13 +635,19 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             esp_netif_ip_info_t ip_info;
             esp_netif_get_ip_info(casted_handler_arg->network_handle->network_config->wifi_ap_if, &ip_info);
             casted_handler_arg->network_handle->server_config->host_ip_addr = ip_info.ip;
+            setup_dns_socket(casted_handler_arg);
             logs_post_log(casted_handler_arg, LOGS_WIFI_ACCESS_POINT_LAUNCHED);
             xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_AP_START);
         }
         else if(event_id == WIFI_EVENT_AP_STOP)
         {
-            
+            close_dns_socket(casted_handler_arg);
             logs_post_log(casted_handler_arg, LOGS_WIFI_ACCESS_POINT_STOPPED);
+        }
+        else if(event_id == WIFI_EVENT_AP_STADISCONNECTED)
+        {
+            
+            //xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, HTTP_SERVER_CLIENT_DISCONNECTED);
         }
     }
     else if(event_base == IP_EVENT)
@@ -619,6 +657,13 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             ip_event_got_ip_t* casted_event_data = (ip_event_got_ip_t*)event_data;
             xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_CONNECTED);
             logs_post_log(casted_handler_arg, LOGS_WIFI_STATION_CONNECTION_COMPLETED);
+        }
+        else if(event_id == IP_EVENT_AP_STAIPASSIGNED)
+        {
+            ip_event_ap_staipassigned_t* casted_event_data = (ip_event_ap_staipassigned_t*)event_data;
+            casted_handler_arg->network_handle->server_config->client_ip_addr = casted_event_data->ip;
+            
+            //xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, HTTP_SERVER_NEW_CLIENT);
         }
     }
     else if(event_base == ESP_HTTP_SERVER_EVENT)
@@ -632,7 +677,7 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             }
             logs_post_log(casted_handler_arg, LOGS_HTTP_SERVER_STARTED);
         }
-        if(event_id == HTTP_SERVER_EVENT_STOP)
+        else if(event_id == HTTP_SERVER_EVENT_STOP)
         {
             if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
             {
@@ -673,7 +718,13 @@ void NETWORK_setup_wifi(ContextManager* context)
     context->network_handle->network_config->wifi_ap_config = wifi_ap_config;
     esp_wifi_set_mode(WIFI_MODE_APSTA);
     esp_wifi_set_config(WIFI_IF_AP, &wifi_ap_config);
-    
+    esp_netif_dhcps_stop(context->network_handle->network_config->wifi_ap_if);
+    esp_netif_dns_info_t dns_info = 
+    {
+    .ip = ESP_IP4ADDR_INIT(192, 168, 4, 1)
+    };
+    esp_netif_set_dns_info(context->network_handle->network_config->wifi_ap_if, ESP_NETIF_DNS_MAIN, &dns_info);
+    esp_netif_dhcps_start(context->network_handle->network_config->wifi_ap_if);
     esp_wifi_start();
 }
 
@@ -973,8 +1024,33 @@ void NETWORK_connect_to_chosen_access_point(ContextManager* context)
 }
 
 //tampered function for freeing session context data
+void open_session_func(httpd_handle_t hd, int sockfd)
+{
+    size_t sockfds_num;
+    httpd_get_client_list(hd, &sockfds_num, NULL);
+    if(sockfds_num > 1)
+    {
+        int sockfds[20];
+        size_t max_allowed = 20;
+        httpd_get_client_list(hd, &max_allowed, sockfds);
+        for(int i = 0; i<sockfds_num; i++)
+        {
+            if(sockfds[i] != sockfd)
+                httpd_sess_trigger_close(hd, sockfds[i]);
+        }
+    }
+    
+}
+
 void free_ctx(void* ctx)
 {}
+
+esp_err_t index_uri_handler(httpd_req_t* recv)
+{
+    httpd_resp_set_type(recv, HTTPD_TYPE_TEXT);
+    httpd_resp_send(recv, index_html, strlen(index_html));
+    return ESP_OK;
+}
 
 esp_err_t connection_uri_handler(httpd_req_t* recv)
 {
@@ -1058,7 +1134,7 @@ void reply_network_connection(void* args)
                 if(casted_args->network_config->wifi_error == 0 && casted_args->network_config->flags.is_sta_connected == 1)
                 {
                     xSemaphoreGive(casted_args->network_config->flags_semaphore);
-                     casted_args->network_config->wifi_error = -1;
+                    casted_args->network_config->wifi_error = -1;
                     xSemaphoreGive(casted_args->network_config->wifi_error_semaphore);
                     char reply_buf[256];
                     esp_netif_ip_info_t ip_info;
@@ -1168,17 +1244,55 @@ void send_logs_to_ws_client(void* args)
 void session_close_handler(httpd_handle_t hd, int sockfd)
 {
     ContextManager* user_ctx = (ContextManager*)httpd_sess_get_ctx(hd, sockfd);
-    if(sockfd == user_ctx->network_handle->server_config->cnct_sess_sockfd)
+    if(user_ctx != NULL)
     {
-        logs_post_log(user_ctx, LOGS_WS_CONNECTION_SESSION_CLOSED);
-        user_ctx->network_handle->server_config->cnct_sess_sockfd = -1;
+        if(sockfd == user_ctx->network_handle->server_config->cnct_sess_sockfd)
+        {
+            logs_post_log(user_ctx, LOGS_WS_CONNECTION_SESSION_CLOSED);
+            user_ctx->network_handle->server_config->cnct_sess_sockfd = -1;
+        }
+        if(sockfd == user_ctx->network_handle->server_config->logs_sess_sockfd)
+        {
+            logs_post_log(user_ctx, LOGS_WS_LOGS_SESSION_CLOSED);
+            user_ctx->network_handle->server_config->logs_sess_sockfd = -1;
+        }
     }
-    if(sockfd == user_ctx->network_handle->server_config->logs_sess_sockfd)
-    {
-        logs_post_log(user_ctx, LOGS_WS_LOGS_SESSION_CLOSED);
-        user_ctx->network_handle->server_config->logs_sess_sockfd = -1;
-    }
+    
     close(sockfd);
+}
+
+esp_err_t msft_cnct_test_uri_handler(httpd_req_t* recv)
+{
+    //httpd_resp_set_status(recv, "200 OK");
+    //const char* resp = "Microsoft Connect Test";
+    //httpd_resp_send(recv, resp, strlen(resp));
+    httpd_resp_set_status(recv, "302 Found");
+    httpd_resp_set_hdr(recv, "Location", "http://192.168.4.1/index.html");
+    httpd_resp_send(recv, NULL, 0);
+    return ESP_OK;
+}
+
+esp_err_t http_server_error_handler(httpd_req_t *req, httpd_err_code_t error)
+{
+    if(error == HTTPD_404_NOT_FOUND)
+    {
+        size_t amount_clients = 20;
+        int client_sockfds[20];
+        httpd_get_client_list(req->handle, &amount_clients, client_sockfds);
+        if(amount_clients < 2)
+        {
+            httpd_resp_set_status(req, "302 Found");
+            httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/index.html");
+            httpd_resp_send(req, NULL, 0);
+        }
+        else
+        {
+            httpd_resp_set_status(req, "200 OK");
+            httpd_resp_send(req, NULL, 0);
+        }
+        return ESP_OK;
+    }
+    return ESP_FAIL;
 }
 
 void NETWORK_launch_http_server(ContextManager* context)
@@ -1189,6 +1303,21 @@ void NETWORK_launch_http_server(ContextManager* context)
         http_server_config.close_fn = session_close_handler;
         http_server_config.core_id = 1;
         httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
+
+        httpd_uri_t index_uri = 
+        {
+            .method = HTTP_GET,
+            .uri = "/index.html",
+            .user_ctx = NULL,
+            .handler = index_uri_handler
+        };
+        httpd_uri_t msft_cnct_test = 
+        {
+            .method = HTTP_GET,
+            .uri = "/connecttest.txt",
+            .user_ctx = NULL,
+            .handler = msft_cnct_test_uri_handler
+        };
         httpd_uri_t connection_uri = 
         {
             .method = HTTP_GET,
@@ -1206,8 +1335,12 @@ void NETWORK_launch_http_server(ContextManager* context)
             .is_websocket = true
         };
         
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &index_uri);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &msft_cnct_test);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
+
+        httpd_register_err_handler(context->network_handle->server_config->http_server, HTTPD_404_NOT_FOUND, http_server_error_handler);
     }
 }
 
@@ -1479,6 +1612,65 @@ void NETWORK_operation_task(void* network_task_args)
     nvs_flash_deinit();
 }
 
+void NETWORK_DNS_task(void* network_task_args)
+{
+    ContextManager* context = (ContextManager*)network_task_args;
+    char buffer[512];
+    while(1)
+    {
+        struct sockaddr_in from;
+        size_t from_size = sizeof(from);
+        int packet_len = recvfrom(context->network_handle->server_config->dns_socket, buffer, sizeof(buffer), 0, (struct sockaddr*)&from, (socklen_t*)&from_size);
+        if(packet_len<0)
+        {
+            if(errno == EBADF)
+                break;
+        }
+        else if(packet_len>0)
+        {
+            buffer[2] = 0x81;
+            buffer[3] = 0x80;
+            buffer[6] = 0x00;
+            buffer[7] = 0x01;
+            char* cursor = buffer + 12;
+            while(*cursor != 0x00)
+            {
+                cursor++;
+            }
+            cursor++;
+            cursor += 4;
+            *cursor = 0xC0;
+            cursor++;
+            *cursor = 0x0C;
+            cursor++;
+            *cursor = 0x00;
+            cursor++;
+            *cursor = 0x01;
+            cursor++;
+            *cursor = 0x00; cursor++;
+            *cursor = 0x01; cursor++;
+            *cursor = 0x00;
+            cursor++;
+            *cursor = 0x00;
+            cursor++;
+            *cursor = 0x00;
+            cursor++;
+            *cursor = 0x3C;
+            cursor++;
+            *cursor = 0x00;
+            cursor++;
+            *cursor = 0x04;
+            cursor++;
+            memcpy(cursor, &context->network_handle->server_config->host_ip_addr.addr, sizeof(uint32_t));
+            cursor += 4;
+            size_t packet_size = cursor-buffer;
+            sendto(context->network_handle->server_config->dns_socket, buffer, packet_size, 0, (struct sockaddr*)&from, from_size);
+        }
+        
+    }
+    vTaskDelete(NULL);
+    context->network_handle->dns_task = NULL;
+}
 
 void context_NETWORK_init(ContextManager* context)
 {
@@ -1492,6 +1684,7 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->server_config->sock_ctx = (char*)malloc(1024);
     context->network_handle->server_config->http_server = NULL;
     context->network_handle->server_config->if_turning_off = 0;
+    context->network_handle->server_config->dns_socket = -1;
     context->network_handle->network_config->wifi_error = -1;
     context->network_handle->network_config->wifi_error_semaphore = xSemaphoreCreateMutex();
     context->network_handle->network_config->flags_semaphore = xSemaphoreCreateBinary();
@@ -1502,6 +1695,7 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
     context->network_handle->network_mqtt_vars->mqtt_buffer_semaphore = xSemaphoreCreateMutex();
     context->network_handle->mqtt_task = NULL;
+    context->network_handle->dns_task = NULL;
 }
 
 void NETWORK_start(ContextManager* context)
