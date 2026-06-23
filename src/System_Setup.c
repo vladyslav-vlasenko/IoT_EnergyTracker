@@ -66,6 +66,7 @@ typedef struct NETWORK_variables
             uint8_t if_sta_rude_disconnect : 1;
             uint8_t if_sta_switch_to_other_network : 1;
             uint8_t if_ap_is_on : 1;
+            uint8_t if_http_server_client_is_connected : 1;
         };
     } flags;
 } NETWORK_variables;
@@ -147,7 +148,9 @@ typedef enum network_event_t
     MQTT_RECEIVED_COMMAND = BIT6,
     MQTT_BROKER_RECONNECT = BIT7,
     MQTT_STOP_FOR_STA_RESTART = BIT8,
-    MQTT_STOP_DUE_TO_STA_DISCONNECT = BIT10
+    MQTT_STOP_DUE_TO_STA_DISCONNECT = BIT10,
+    //Special events
+    HTTP_NETWORK_GET_STATE = BIT14
 
 } network_event_t;
 
@@ -646,7 +649,11 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
         }
         else if(event_id == WIFI_EVENT_AP_STADISCONNECTED)
         {
-            
+            if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_handler_arg->network_handle->network_config->flags.if_http_server_client_is_connected = 0;
+                xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+            }
             //xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, HTTP_SERVER_CLIENT_DISCONNECTED);
         }
     }
@@ -662,7 +669,11 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
         {
             ip_event_ap_staipassigned_t* casted_event_data = (ip_event_ap_staipassigned_t*)event_data;
             casted_handler_arg->network_handle->server_config->client_ip_addr = casted_event_data->ip;
-            
+            if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_handler_arg->network_handle->network_config->flags.if_http_server_client_is_connected = 1;
+                xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
+            }
             //xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, HTTP_SERVER_NEW_CLIENT);
         }
     }
@@ -1052,6 +1063,51 @@ esp_err_t index_uri_handler(httpd_req_t* recv)
     return ESP_OK;
 }
 
+void get_state(ContextManager* context, char* buffer)
+{
+    char mid_buffer[256];
+    int global_len = 0;
+    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+    {
+        if(context->network_handle->network_config->flags.is_sta_connected == 1)
+        {
+            int len = sprintf(mid_buffer + global_len, "connected to %s\n", context->network_handle->network_config->all_access_points[context->network_handle->network_config->connected_network_num-1].ssid);
+            global_len += len;
+        }
+        else if(context->network_handle->network_config->flags.is_sta_connected == 0)
+        {
+            int len = sprintf(mid_buffer + global_len, "disconnected from any WLAN\n");
+            global_len += len;
+        }
+        if(context->network_handle->network_config->flags.if_ap_is_on == 1)
+        {
+            int len = sprintf(mid_buffer + global_len, "HTTP server is ON\n");
+            global_len += len;
+            if(context->network_handle->network_config->flags.if_http_server_client_is_connected == 1)
+            {
+                int len = sprintf(mid_buffer + global_len, "Server client's IP: " IPSTR "\n", IP2STR(&context->network_handle->server_config->client_ip_addr));
+                global_len += len;
+            }
+        }
+        else if(context->network_handle->network_config->flags.if_ap_is_on == 0)
+        {
+            int len = sprintf(mid_buffer + global_len, "HTTP server is OFF\n");
+            global_len += len;
+        }
+        xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+    }
+    buffer[0] = '\0';
+    if(global_len < 255)
+    {
+        sprintf(buffer, "%s", mid_buffer);
+    }
+    else
+    {
+        memcpy(buffer, mid_buffer, sizeof(buffer)-1);
+        buffer[sizeof(buffer)-1] = '\0';
+    }
+}
+
 esp_err_t connection_uri_handler(httpd_req_t* recv)
 {
     ContextManager* casted_ctx = (ContextManager*)recv->user_ctx;
@@ -1089,11 +1145,16 @@ esp_err_t connection_uri_handler(httpd_req_t* recv)
         {
             xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, WIFI_SOFT_DISCONNECTION);
         }
+        else if(strcmp((char*)ws_packet.payload, "state") == 0)
+        {
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_NETWORK_GET_STATE);
+        }
         else if(strstr((char*)ws_packet.payload, "connect") != NULL)
         {
             sprintf(casted_ctx->network_handle->server_config->sock_ctx, "%s", ws_packet.payload);
             xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_GOT_WIFI_CREDENTIALS);
         }
+        
         
     }
     
@@ -1180,6 +1241,28 @@ void reply_network_connection(void* args)
 
         }
             
+    }
+    
+}
+
+void http_server_send_network_state(void* args)
+{
+    ContextManager* casted_args = (ContextManager*)args;
+    if(casted_args->network_handle->server_config->cnct_sess_sockfd != -1)
+    {
+        httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(casted_args->network_handle->server_config->http_server, casted_args->network_handle->server_config->cnct_sess_sockfd);
+        if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+        {
+            char reply_buffer[256];
+            get_state(casted_args, reply_buffer);
+            httpd_ws_frame_t ws_packet;
+            ws_packet.type = HTTPD_WS_TYPE_TEXT;
+            int packet_size = strlen(reply_buffer);
+            ws_packet.len = packet_size;
+            ws_packet.payload = (uint8_t*)reply_buffer;
+            httpd_ws_send_frame_async(casted_args->network_handle->server_config->http_server, 
+                casted_args->network_handle->server_config->cnct_sess_sockfd, &ws_packet);
+        }
     }
     
 }
@@ -1272,6 +1355,14 @@ esp_err_t msft_cnct_test_uri_handler(httpd_req_t* recv)
     return ESP_OK;
 }
 
+esp_err_t android_cnct_test_uri_handler(httpd_req_t* recv)
+{
+    httpd_resp_set_status(recv, "302 Found");
+    httpd_resp_set_hdr(recv, "Location", "http://192.168.4.1/index.html");
+    httpd_resp_send(recv, NULL, 0);
+    return ESP_OK;
+}
+
 esp_err_t http_server_error_handler(httpd_req_t *req, httpd_err_code_t error)
 {
     if(error == HTTPD_404_NOT_FOUND)
@@ -1288,6 +1379,8 @@ esp_err_t http_server_error_handler(httpd_req_t *req, httpd_err_code_t error)
         else
         {
             httpd_resp_set_status(req, "200 OK");
+            //httpd_resp_set_status(req, "302 Found");
+            //httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/index.html");
             httpd_resp_send(req, NULL, 0);
         }
         return ESP_OK;
@@ -1303,7 +1396,6 @@ void NETWORK_launch_http_server(ContextManager* context)
         http_server_config.close_fn = session_close_handler;
         http_server_config.core_id = 1;
         httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
-
         httpd_uri_t index_uri = 
         {
             .method = HTTP_GET,
@@ -1317,6 +1409,13 @@ void NETWORK_launch_http_server(ContextManager* context)
             .uri = "/connecttest.txt",
             .user_ctx = NULL,
             .handler = msft_cnct_test_uri_handler
+        };
+        httpd_uri_t android_cnct_test = 
+        {
+            .method = HTTP_GET,
+            .uri = "/",
+            .user_ctx = NULL,
+            .handler = android_cnct_test_uri_handler
         };
         httpd_uri_t connection_uri = 
         {
@@ -1335,8 +1434,10 @@ void NETWORK_launch_http_server(ContextManager* context)
             .is_websocket = true
         };
         
+        
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &index_uri);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &msft_cnct_test);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &android_cnct_test);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
 
@@ -1433,7 +1534,7 @@ void NETWORK_operation_task(void* network_task_args)
         network_event_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, 
             WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_START|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|
             WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON|WIFI_SOFT_DISCONNECTION|
-            WIFI_STA_RECONNECT, pdTRUE,  
+            WIFI_STA_RECONNECT|HTTP_NETWORK_GET_STATE, pdTRUE,  
         pdFALSE, portMAX_DELAY);
 
        /*else if((network_event_bits & WIFI_INESTAB_CNCT) != 0 && reconnection == true)
@@ -1569,6 +1670,7 @@ void NETWORK_operation_task(void* network_task_args)
                 }
                 else if(casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 1)
                 {
+                    casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network = 0;
                     xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                     NETWORK_connect_to_chosen_access_point(casted_args);
                 }
@@ -1605,6 +1707,10 @@ void NETWORK_operation_task(void* network_task_args)
             casted_args->logs_handle->logs_vars->enabled_ws_client_logs_display = 1;
             logs_post_log(casted_args, LOGS_ENABLE_WS_READING);
 
+        }
+        if((network_event_bits & HTTP_NETWORK_GET_STATE) != 0)
+        {
+            httpd_queue_work(casted_args->network_handle->server_config->http_server, http_server_send_network_state, (void*)casted_args);
         }
         vTaskDelay(10);
     }
