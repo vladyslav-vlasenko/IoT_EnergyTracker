@@ -50,10 +50,10 @@ typedef struct NETWORK_variables
     wifi_config_t wifi_ap_config;
     wifi_ap_record_t* all_access_points;
     int number_of_access_points;
-    wifi_ap_record_t connected_access_point;
     EventGroupHandle_t network_events;
     SemaphoreHandle_t wifi_error_semaphore;
-    SemaphoreHandle_t flags_semaphore; 
+    SemaphoreHandle_t flags_semaphore;
+    int amount_of_nvs_stored;  
     int8_t wifi_error; //initialy equals -1, when sta is connected - it is set to 0.
     union
     {
@@ -67,6 +67,7 @@ typedef struct NETWORK_variables
             uint8_t if_sta_switch_to_other_network : 1;
             uint8_t if_ap_is_on : 1;
             uint8_t if_http_server_client_is_connected : 1;
+            uint8_t if_connecting_via_nvs_creds : 1;
         };
     } flags;
 } NETWORK_variables;
@@ -525,9 +526,10 @@ void UART_transmitter_receive(UARTtransmitter_handle_t* uart_transmitter_handle)
 void NETWORK_setup_wifi(ContextManager* context);
 void NETWORK_scan_net(NETWORK_handle_t* network_handle);
 void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle);
-void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, wifi_ap_record_t* access_point, char* password);
+void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, uint8_t* ssid, uint8_t* bssid, char* password);
 void NETWORK_choose_access_point(ContextManager* network_task_args);
 void NETWORK_DNS_task(void*);
+void get_state(ContextManager* context, char* buffer);
 
 void mqtt_stop(ContextManager* context)
 {
@@ -841,15 +843,15 @@ void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle)
     }
 }
 
-void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, wifi_ap_record_t* access_point, char* password)
+void NETWORK_config_wifi_station(NETWORK_handle_t* network_handle, uint8_t* ssid, uint8_t* bssid, char* password)
 {
     wifi_sta_config_t station_configs = 
     {
         .bssid_set = 0
     };
     strncpy((char*)station_configs.password, password, 64*sizeof(uint8_t));
-    strncpy((char*)station_configs.ssid, (char*)access_point->ssid, 32*sizeof(uint8_t));
-    memcpy(station_configs.bssid, access_point->bssid, 6);
+    strncpy((char*)station_configs.ssid, (char*)ssid, 32*sizeof(uint8_t));
+    memcpy(station_configs.bssid, bssid, 6);
     wifi_config_t wifi_cfg = 
     {
         .sta = station_configs
@@ -1072,7 +1074,12 @@ void NETWORK_mqtt_task(void* args)
                         {
                             if(strcmp(partition, "netstate") == 0)
                             {
-                                casted_args->network_handle->network_mqtt_vars->mqtt_flags.mqtt_received_command = 1;
+                                if(xSemaphoreTake(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore, 10))
+                                {
+                                    get_state(casted_args, casted_args->network_handle->network_mqtt_vars->text_buffer);
+                                    esp_mqtt_client_publish(casted_args->network_handle->network_mqtt_vars->mqtt_client, mqtt_manage_send_topic, casted_args->network_handle->network_mqtt_vars->text_buffer, strlen(casted_args->network_handle->network_mqtt_vars->text_buffer), 1, true);
+                                    xSemaphoreGive(casted_args->network_handle->network_mqtt_vars->mqtt_buffer_semaphore);
+                                }
                             }
                         }
                     }
@@ -1130,11 +1137,11 @@ void NETWORK_connect_to_chosen_access_point(ContextManager* context)
             char pwd_str[64] = {0};
             sscanf(context->network_handle->server_config->sock_ctx, "connect %63[^:]:%63s", num_str, pwd_str);
             int network_num = atoi(num_str);
-            context->network_handle->network_config->connected_access_point = context->network_handle->network_config->all_access_points[network_num-1];
+            wifi_ap_record_t connected_access_point = context->network_handle->network_config->all_access_points[network_num-1];
             heap_caps_free(context->network_handle->network_config->all_access_points);
             context->network_handle->network_config->all_access_points = NULL;
-            ESP_LOGI("MESSAGE", "Connection to network %s. Password: %s", context->network_handle->network_config->connected_access_point.ssid, pwd_str);
-            NETWORK_config_wifi_station(context->network_handle, &context->network_handle->network_config->connected_access_point, pwd_str);
+            ESP_LOGI("MESSAGE", "Connection to network %s. Password: %s", connected_access_point.ssid, pwd_str);
+            NETWORK_config_wifi_station(context->network_handle, connected_access_point.ssid, connected_access_point.bssid, pwd_str);
             ESP_ERROR_CHECK(esp_wifi_connect());
         }
         else
@@ -1181,7 +1188,7 @@ void get_state(ContextManager* context, char* buffer)
         if(context->network_handle->network_config->flags.is_sta_connected == 1)
         {
             
-            int len = sprintf(mid_buffer + global_len, "connected to %s\n", context->network_handle->network_config->connected_access_point.ssid);
+            int len = sprintf(mid_buffer + global_len, "connected to %s\n", context->network_handle->network_config->wifi_sta_config.sta.ssid);
             global_len += len;
         }
         else if(context->network_handle->network_config->flags.is_sta_connected == 0)
@@ -1613,6 +1620,129 @@ void NETWORK_ap_turn_off(ContextManager* context)
     
 }
 
+void NETWORK_connect_to_NVS_net(ContextManager* context)
+{
+    
+    nvs_handle_t nvs_wifi_handle;
+    esp_err_t nvs_err = nvs_open("WiFi", NVS_READONLY, &nvs_wifi_handle);
+    if(nvs_err != ESP_OK)
+    {
+        ESP_LOGI("NVS_ERROR", "Can't open NVS");
+        return;
+    }
+    size_t nvs_count;
+    nvs_err = nvs_get_used_entry_count(nvs_wifi_handle, &nvs_count);
+    if(nvs_err != ESP_OK)
+    {
+        nvs_close(nvs_wifi_handle);
+        ESP_LOGI("NVS_ERROR", "Can't get count NVS");
+        return;
+    }
+    if(nvs_count > 1)
+    {
+        if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+        {
+            if(context->network_handle->network_config->flags.is_sta_connected == 0)
+            {
+                xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+                NETWORK_scan_net(context->network_handle);
+            }
+            else xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+        }
+        nvs_iterator_t nvs_iter = NULL;
+        nvs_err = nvs_entry_find_in_handle(nvs_wifi_handle, NVS_TYPE_BLOB, &nvs_iter);
+        if(nvs_err != ESP_OK)
+        {
+            nvs_close(nvs_wifi_handle);
+            ESP_LOGI("NVS_ERROR", "Can't get iterator");
+            return;
+        }
+        int network_amount = 0;
+        char key[16];
+        bool if_coinsides = false;
+        while(nvs_err == ESP_OK)
+        {
+            nvs_entry_info_t entry_info;
+            nvs_entry_info(nvs_iter, &entry_info);
+            if(strstr(entry_info.key, "bssid") == entry_info.key)
+            {
+                network_amount++;
+                
+                if(if_coinsides == false && xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+                {
+                    if(context->network_handle->network_config->flags.is_sta_connected == 0)
+                    {
+                        xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+                        int network_num = 0;
+                        sscanf(entry_info.key, "bssid%d", &network_num);
+                        uint8_t bssid[6];
+                        size_t bssid_size = 6;
+                        nvs_get_blob(nvs_wifi_handle, entry_info.key, bssid, &bssid_size);
+                        for(int i = 0; i<context->network_handle->network_config->number_of_access_points; i++)
+                        {
+                            if(memcmp(bssid, context->network_handle->network_config->all_access_points[i].bssid, 6) == 0)
+                            {
+                                snprintf(key, 15, "ssid%d", network_num);
+                                char ssid[33];
+                                size_t ssid_size = 33;
+                                nvs_get_str(nvs_wifi_handle, key, ssid, &ssid_size);
+                                if(strcmp((char*)ssid, (char*)context->network_handle->network_config->all_access_points[i].ssid) == 0)
+                                {
+                                    if_coinsides = true;
+                                    snprintf(key, 15, "pwd%d", network_num);
+                                    char pwd[65];
+                                    size_t pwd_size = 65;
+                                    nvs_get_str(nvs_wifi_handle, key, pwd, &pwd_size);
+                                    if(xSemaphoreTake(context->network_handle->network_config->flags_semaphore, 10))
+                                    {
+                                        context->network_handle->network_config->flags.if_connecting_via_nvs_creds = 1;
+                                        xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+                                    }
+                                    NETWORK_config_wifi_station(context->network_handle, (uint8_t*)ssid, (uint8_t*)bssid, pwd);
+                                    ESP_ERROR_CHECK(esp_wifi_connect());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    else xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
+                }
+                
+
+            }
+            nvs_err = nvs_entry_next(&nvs_iter);
+        }
+        nvs_release_iterator(nvs_iter);
+        context->network_handle->network_config->amount_of_nvs_stored = network_amount;
+    }
+    nvs_close(nvs_wifi_handle);
+}
+
+void NETWORK_write_network_to_NVS(ContextManager* context)
+{
+    if(context->network_handle->network_config->amount_of_nvs_stored < 9)
+    {
+        nvs_handle_t nvs_wifi_handle;
+        esp_err_t nvs_err = nvs_open("WiFi", NVS_READWRITE, &nvs_wifi_handle);
+        if(nvs_err != ESP_OK)
+        {
+            ESP_LOGI("NVS_ERROR", "Can't open NVS to write");
+            return;
+        }
+        context->network_handle->network_config->amount_of_nvs_stored++;
+        char bssid_key[16];
+        snprintf(bssid_key, 15, "bssid%d", context->network_handle->network_config->amount_of_nvs_stored);
+        nvs_set_blob(nvs_wifi_handle, bssid_key, context->network_handle->network_config->wifi_sta_config.sta.bssid, 6);
+        char ssid_key[16];
+        snprintf(ssid_key, 15, "ssid%d", context->network_handle->network_config->amount_of_nvs_stored);
+        nvs_set_str(nvs_wifi_handle, ssid_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.ssid);
+        char pwd_key[16];
+        snprintf(pwd_key, 15, "pwd%d", context->network_handle->network_config->amount_of_nvs_stored);
+        nvs_set_str(nvs_wifi_handle, pwd_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.password);
+        nvs_commit(nvs_wifi_handle);
+        nvs_close(nvs_wifi_handle);
+    }
+}
 
 void NETWORK_operation_task(void* network_task_args)
 {
@@ -1636,8 +1766,7 @@ void NETWORK_operation_task(void* network_task_args)
 
         if((network_event_bits & WIFI_START) != 0)
         {
-            //NETWORK_scan_net(casted_args->network_handle);
-            //NETWORK_print_all_access_points(casted_args->network_handle);
+            NETWORK_connect_to_NVS_net(casted_args);
         }
         if((network_event_bits & WIFI_CONNECTED) != 0)
         {
@@ -1669,7 +1798,16 @@ void NETWORK_operation_task(void* network_task_args)
                 if(casted_args->network_handle->network_config->flags.if_sta_restarting == 0 &&
                    casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 0)
                     {
-                        xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                        if(casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds == 0)
+                        {
+                            xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                            NETWORK_write_network_to_NVS(casted_args);
+                        }
+                        else 
+                        {
+                            casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds = 0;
+                            xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                        }
                         if(casted_args->network_handle->mqtt_task == NULL)
                             xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
                         else
@@ -1883,6 +2021,7 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_mqtt_vars = (NETWORK_mqtt_variables*)heap_caps_malloc(sizeof(NETWORK_mqtt_variables), MALLOC_CAP_8BIT);
     context->network_handle->network_config->all_access_points = NULL;
     context->network_handle->network_config->number_of_access_points = 0;
+    context->network_handle->network_config->amount_of_nvs_stored = 0;
     context->network_handle->network_config->network_events = xEventGroupCreate();
     context->network_handle->server_config->sock_ctx = (char*)malloc(1024);
     context->network_handle->server_config->http_server = NULL;
