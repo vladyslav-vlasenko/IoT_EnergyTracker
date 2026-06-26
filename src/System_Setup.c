@@ -80,9 +80,9 @@ typedef struct SERVER_variables
     int dns_socket;
     esp_ip4_addr_t host_ip_addr;
     esp_ip4_addr_t client_ip_addr;
-    uint8_t if_turning_off : 1;
     int cnct_sess_sockfd; //sockfd refered to connection session
     int logs_sess_sockfd; //sockfd refered to logs display session
+    SemaphoreHandle_t sock_ctx_semaphore;
     char* sock_ctx;
 } SERVER_variables;
 
@@ -155,6 +155,8 @@ typedef enum network_event_t
     MQTT_SEND_COMMAND_REPLY = BIT11,
     //Special events
     HTTP_NETWORK_GET_STATE = BIT14,
+    NETWORK_NVS_ERASE_NET = BIT15,
+    NETWORK_NVS_SHOW_ALL_NETS = BIT17,
     //Command replies
     CMD_REPLY_AP_STOP = 1,
     CMD_REPLY_AP_START = 2,
@@ -828,7 +830,7 @@ void NETWORK_scan_net(NETWORK_handle_t* network_handle)
 void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle)
 {
 
-    if (network_handle->network_config->all_access_points != NULL)
+    if (network_handle->network_config->all_access_points != NULL && xSemaphoreTake(network_handle->server_config->sock_ctx_semaphore, 10))
     {
         char* ptr = network_handle->server_config->sock_ctx;
         for(int i = 0; i<network_handle->network_config->number_of_access_points; i++)
@@ -839,7 +841,6 @@ void NETWORK_print_all_access_points(NETWORK_handle_t* network_handle)
             ptr += len;
         }
         *ptr = '\0';
-        //ESP_LOGI("NETWORKS", "IN CONTEXT %s", network_handle->server_config->sock_ctx);
     }
 }
 
@@ -1135,7 +1136,12 @@ void NETWORK_connect_to_chosen_access_point(ContextManager* context)
             xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
             char num_str[64] = {0};
             char pwd_str[64] = {0};
-            sscanf(context->network_handle->server_config->sock_ctx, "connect %63[^:]:%63s", num_str, pwd_str);
+            if(xSemaphoreTake(context->network_handle->server_config->sock_ctx_semaphore, 0) == pdFALSE)
+            {
+                sscanf(context->network_handle->server_config->sock_ctx, "connect %63[^:]:%63s", num_str, pwd_str);
+                xSemaphoreGive(context->network_handle->server_config->sock_ctx_semaphore);
+            }
+            
             int network_num = atoi(num_str);
             wifi_ap_record_t connected_access_point = context->network_handle->network_config->all_access_points[network_num-1];
             heap_caps_free(context->network_handle->network_config->all_access_points);
@@ -1266,13 +1272,26 @@ esp_err_t connection_uri_handler(httpd_req_t* recv)
         {
             xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_NETWORK_GET_STATE);
         }
-        else if(strstr((char*)ws_packet.payload, "connect") != NULL)
+        else if(strstr((char*)ws_packet.payload, "connect") == (char*)ws_packet.payload)
         {
-            sprintf(casted_ctx->network_handle->server_config->sock_ctx, "%s", ws_packet.payload);
+            if(xSemaphoreTake(casted_ctx->network_handle->server_config->sock_ctx_semaphore, 10))
+            {
+                sprintf(casted_ctx->network_handle->server_config->sock_ctx, "%s", ws_packet.payload);
+            }
             xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, HTTP_GOT_WIFI_CREDENTIALS);
         }
-        
-        
+        else if(strstr((char*)ws_packet.payload, "nvs erase") == (char*)ws_packet.payload)
+        {
+            if(xSemaphoreTake(casted_ctx->network_handle->server_config->sock_ctx_semaphore, 10))
+            {
+                sprintf(casted_ctx->network_handle->server_config->sock_ctx, "%s", ws_packet.payload);
+            }
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, NETWORK_NVS_ERASE_NET);
+        }
+        else if(strstr((char*)ws_packet.payload, "nvs all") == (char*)ws_packet.payload)
+        {
+            xEventGroupSetBits(casted_ctx->network_handle->network_config->network_events, NETWORK_NVS_SHOW_ALL_NETS);
+        }
     }
     
     free(ws_packet.payload);
@@ -1282,15 +1301,21 @@ esp_err_t connection_uri_handler(httpd_req_t* recv)
 void send_network_scan(void* args)
 {
     NETWORK_handle_t* casted_args = (NETWORK_handle_t*)args;
-    //httpd_resp_send(casted_args->server_config->session_recv, casted_args->server_config->sock_ctx, strlen(casted_args->server_config->sock_ctx));
-    //httpd_req_async_handler_complete(casted_args->server_config->session_recv);
+    char buffer[1024];
+    if(xSemaphoreTake(casted_args->server_config->sock_ctx_semaphore, 0) == pdFALSE)
+    {
+        sprintf(buffer, "%s", casted_args->server_config->sock_ctx);
+        xSemaphoreGive(casted_args->server_config->sock_ctx_semaphore);
+    }
+    else
+        xSemaphoreGive(casted_args->server_config->sock_ctx_semaphore);
     httpd_ws_client_info_t cnct_client_info = httpd_ws_get_fd_info(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd);
     if(cnct_client_info == HTTPD_WS_CLIENT_WEBSOCKET)
     {
         httpd_ws_frame_t cnct_ws_packet;
-        cnct_ws_packet.len = strlen(casted_args->server_config->sock_ctx);
         cnct_ws_packet.type = HTTPD_WS_TYPE_TEXT;
-        cnct_ws_packet.payload = (uint8_t*)casted_args->server_config->sock_ctx;
+        cnct_ws_packet.payload = (uint8_t*)buffer;
+        cnct_ws_packet.len = strlen(buffer);
         httpd_ws_send_frame_async(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd, 
         &cnct_ws_packet);
     }
@@ -1384,6 +1409,71 @@ void http_server_send_network_state(void* args)
     
 }
 
+typedef struct WS_ERASE_REPLY_TYPE
+{
+    ContextManager* context;
+    BaseType_t if_erased;
+} WS_ERASE_REPLY_TYPE;
+
+
+
+void http_server_send_nvs_erase_reply(void* args)
+{
+    WS_ERASE_REPLY_TYPE* casted_args = (WS_ERASE_REPLY_TYPE*)args;
+    ContextManager* context = casted_args->context;
+    BaseType_t if_erased = casted_args->if_erased;
+    httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, context->network_handle->server_config->cnct_sess_sockfd);
+    if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+    {
+        httpd_ws_frame_t ws_packet;
+        ws_packet.type = HTTPD_WS_TYPE_TEXT;
+        char answer[40];
+        if(if_erased == pdTRUE)
+            snprintf(answer, 59, "Succesfully erased net from NVS list");
+        else if(if_erased == pdFALSE)
+            snprintf(answer, 59, "Didn't find this net in NVS list");
+        ws_packet.payload = (uint8_t*)answer;
+        ws_packet.len = strlen(answer);
+        httpd_ws_send_frame_async(context->network_handle->server_config->http_server, context->network_handle->server_config->cnct_sess_sockfd, &ws_packet);
+    }
+    heap_caps_free(args);
+}
+
+void http_server_send_nvs_all_nets_reply(void* args)
+{
+    ContextManager* casted_args = (ContextManager*)args;
+    
+    char buffer[1024];
+    if(xSemaphoreTake(casted_args->network_handle->server_config->sock_ctx_semaphore, 0) == pdFALSE)
+    {
+        sprintf(buffer, "%s", casted_args->network_handle->server_config->sock_ctx);
+        xSemaphoreGive(casted_args->network_handle->server_config->sock_ctx_semaphore);
+    }
+    else 
+        xSemaphoreGive(casted_args->network_handle->server_config->sock_ctx_semaphore);
+    httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(casted_args->network_handle->server_config->http_server, casted_args->network_handle->server_config->cnct_sess_sockfd);
+    if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
+    {
+        httpd_ws_frame_t ws_packet;
+        ws_packet.type = HTTPD_WS_TYPE_TEXT;
+        if(casted_args->network_handle->network_config->amount_of_nvs_stored == 0)
+        {
+            char answer[] = "No networks stored in NVS";
+            ws_packet.payload = (uint8_t*)answer;
+            ws_packet.len = strlen(answer);
+        }
+        else if(casted_args->network_handle->network_config->amount_of_nvs_stored > 0)
+        {
+            ws_packet.payload = (uint8_t*)buffer;
+            ws_packet.len = strlen(buffer);
+
+        }
+        httpd_ws_send_frame_async(casted_args->network_handle->server_config->http_server,
+        casted_args->network_handle->server_config->cnct_sess_sockfd, &ws_packet);
+
+    }
+}
+
 esp_err_t logs_display_uri_handler(httpd_req_t* recv)
 {
     ContextManager* casted_ctx = (ContextManager*)recv->user_ctx;
@@ -1435,8 +1525,13 @@ void send_logs_to_ws_client(void* args)
         httpd_ws_frame_t ws_packet;
         memset((void*)&ws_packet, 0, sizeof(httpd_ws_frame_t));
         ws_packet.type = HTTPD_WS_TYPE_TEXT;
-        ws_packet.len = strlen(casted_args->network_handle->server_config->sock_ctx);
-        ws_packet.payload = (uint8_t*)casted_args->network_handle->server_config->sock_ctx;
+        if(xSemaphoreTake(casted_args->network_handle->server_config->sock_ctx_semaphore, 0) == pdFALSE)
+        {
+            ws_packet.len = strlen(casted_args->network_handle->server_config->sock_ctx);
+            ws_packet.payload = (uint8_t*)casted_args->network_handle->server_config->sock_ctx;
+            xSemaphoreGive(casted_args->network_handle->server_config->sock_ctx_semaphore);
+        }
+        
         httpd_ws_send_frame_async(casted_args->network_handle->server_config->http_server, casted_args->network_handle->server_config->logs_sess_sockfd, &ws_packet);
     }
 }
@@ -1603,7 +1698,6 @@ void NETWORK_ap_turn_off(ContextManager* context)
                 httpd_stop(context->network_handle->server_config->http_server);
                 context->network_handle->server_config->http_server = NULL;
             }
-            context->network_handle->server_config->if_turning_off = 1;
             ESP_LOGI("MESSAGE", "TURNING OFF AP");
             mqtt_stop(context);
             vTaskSuspend(context->network_handle->mqtt_task);
@@ -1732,7 +1826,7 @@ int NETWORK_find_net_in_NVS_list(char* net_ssid, uint8_t* net_bssid, nvs_handle_
             uint8_t bssid[6];
             size_t bssid_size = 6;
             nvs_get_blob(nvs_handle, entry_info.key, bssid, &bssid_size);
-            if(memcmp(net_bssid, bssid, 6) == 0)
+            if(net_bssid == NULL || memcmp(net_bssid, bssid, 6) == 0)
             {
                 char ssid_key[16];
                 snprintf(ssid_key, 15, "ssid%d", order_num);
@@ -1745,6 +1839,7 @@ int NETWORK_find_net_in_NVS_list(char* net_ssid, uint8_t* net_bssid, nvs_handle_
                     return order_num;
                 }
             }
+
         }
         nvs_err = nvs_entry_next(&nvs_iter);
     }
@@ -1810,16 +1905,8 @@ void NETWORK_write_network_to_NVS(ContextManager* context)
     }
 }
 
-BaseType_t NETWORK_erase_net_from_NVS(char* ssid, uint8_t* bssid)
+BaseType_t NETWORK_erase_net_from_NVS(int nvs_order_num, nvs_handle_t nvs_wifi_handle)
 {
-    nvs_handle_t nvs_wifi_handle;
-    esp_err_t nvs_err = nvs_open("WiFi", NVS_READWRITE, &nvs_wifi_handle);
-    if(nvs_err != ESP_OK)
-    {
-        ESP_LOGI("NVS ERROR", "Error occured while opening in Erase func");
-        return pdFALSE;
-    }
-    int nvs_order_num = NETWORK_find_net_in_NVS_list(ssid, bssid, nvs_wifi_handle);
     if(nvs_order_num != 0)
     {
         char bssid_key[16];
@@ -1834,11 +1921,91 @@ BaseType_t NETWORK_erase_net_from_NVS(char* ssid, uint8_t* bssid)
         nvs_erase_key(nvs_wifi_handle, ssid_key);
         nvs_erase_key(nvs_wifi_handle, pwd_key);
         nvs_erase_key(nvs_wifi_handle, cnt_key);
-        nvs_close(nvs_wifi_handle);
         return pdTRUE;
     }
-    nvs_close(nvs_wifi_handle);
     return pdFALSE;
+}
+
+void NETWORK_WS_req_erase_net_from_NVS(ContextManager* context)
+{
+    if(xSemaphoreTake(context->network_handle->server_config->sock_ctx_semaphore, 0) == pdFALSE)
+    {
+        int nvs_order_num;
+        sscanf(context->network_handle->server_config->sock_ctx, "nvs erase %d", &nvs_order_num);
+        xSemaphoreGive(context->network_handle->server_config->sock_ctx_semaphore);
+        if(nvs_order_num >= 0)
+        {
+            nvs_handle_t nvs_wifi_handle;
+            esp_err_t nvs_err = nvs_open("WiFi", NVS_READONLY, &nvs_wifi_handle);
+            if(nvs_err != ESP_OK)
+            {
+                ESP_LOGI("NVS ERROR", "Error occured in NETWORK_WS_req_erase_net_from_NVS");
+                return;
+            }
+            BaseType_t if_erased = pdFALSE;
+            if(nvs_order_num == 0)
+            {
+                nvs_order_num = NETWORK_find_net_in_NVS_list((char*)context->network_handle->network_config->wifi_sta_config.sta.ssid,
+                context->network_handle->network_config->wifi_sta_config.sta.bssid, nvs_wifi_handle);
+                if_erased = NETWORK_erase_net_from_NVS(nvs_order_num, nvs_wifi_handle);
+            }
+            else
+            {
+                if_erased = NETWORK_erase_net_from_NVS(nvs_order_num, nvs_wifi_handle);   
+            }
+            nvs_close(nvs_wifi_handle);
+            WS_ERASE_REPLY_TYPE* erase_var = (WS_ERASE_REPLY_TYPE*)heap_caps_malloc(sizeof(WS_ERASE_REPLY_TYPE), MALLOC_CAP_8BIT);
+            erase_var->context = context;
+            erase_var->if_erased = if_erased;
+            httpd_queue_work(context->network_handle->server_config->http_server, http_server_send_nvs_erase_reply, (void*)erase_var);
+            
+        }
+    }
+
+}
+
+void NETWORK_WS_req_show_all_nets(ContextManager* context)
+{
+    if(context->network_handle->network_config->amount_of_nvs_stored > 0)
+    {
+        nvs_handle_t nvs_wifi_handle;
+        esp_err_t nvs_err = nvs_open("WiFi", NVS_READONLY, &nvs_wifi_handle);
+        if(nvs_err != ESP_OK)
+            return;
+        nvs_iterator_t nvs_iter;
+        nvs_err = nvs_entry_find_in_handle(nvs_wifi_handle, NVS_TYPE_BLOB, &nvs_iter);
+        if(nvs_err != ESP_OK)
+        {
+            nvs_close(nvs_wifi_handle);
+            return;
+        }
+            
+        if(xSemaphoreTake(context->network_handle->server_config->sock_ctx_semaphore, 10))
+        {
+            int global_len = 0;
+            while(nvs_err == ESP_OK && nvs_iter != NULL)
+            {
+                nvs_entry_info_t entry_info;
+                nvs_entry_info(nvs_iter, &entry_info);
+                if(strstr(entry_info.key, "bssid") == entry_info.key)
+                {
+                    int order_num;
+                    sscanf(entry_info.key, "bssid%d", &order_num);
+                    char ssid_key[16];
+                    snprintf(ssid_key, 15, "ssid%d", order_num);
+                    char ssid[33];
+                    size_t ssid_size = 33;
+                    nvs_get_str(nvs_wifi_handle, ssid_key, ssid, &ssid_size);
+                    int len = sprintf(context->network_handle->server_config->sock_ctx + global_len, "%d) %s\n", order_num, ssid);
+                    global_len += len;
+                }
+                nvs_err = nvs_entry_next(&nvs_iter);
+            }
+        }  
+        nvs_release_iterator(nvs_iter);
+        nvs_close(nvs_wifi_handle);
+    }
+    httpd_queue_work(context->network_handle->server_config->http_server, http_server_send_nvs_all_nets_reply, (void*)context);
 }
 
 void NETWORK_operation_task(void* network_task_args)
@@ -1851,7 +2018,7 @@ void NETWORK_operation_task(void* network_task_args)
         network_event_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, 
             WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_START|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|
             WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON|WIFI_SOFT_DISCONNECTION|
-            WIFI_STA_RECONNECT|HTTP_NETWORK_GET_STATE, pdTRUE,  
+            WIFI_STA_RECONNECT|HTTP_NETWORK_GET_STATE|NETWORK_NVS_ERASE_NET|NETWORK_NVS_SHOW_ALL_NETS, pdTRUE,  
         pdFALSE, portMAX_DELAY);
 
        /*else if((network_event_bits & WIFI_INESTAB_CNCT) != 0 && reconnection == true)
@@ -2013,8 +2180,16 @@ void NETWORK_operation_task(void* network_task_args)
                             {
                                 casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds = 0;
                                 xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
-                                NETWORK_erase_net_from_NVS((char*)casted_args->network_handle->network_config->wifi_sta_config.sta.ssid,
-                                casted_args->network_handle->network_config->wifi_sta_config.sta.bssid);
+                                nvs_handle_t nvs_wifi_handle;
+                                esp_err_t nvs_err = nvs_open("WiFi", NVS_READONLY, &nvs_wifi_handle);
+                                if(nvs_err != ESP_OK)
+                                {
+                                    ESP_LOGI("NVS ERROR", "Error occured in NETWORK_WS_req_erase_net_from_NVS");
+                                    return;
+                                }
+                                int nvs_order_num = NETWORK_find_net_in_NVS_list((char*)casted_args->network_handle->network_config->wifi_sta_config.sta.ssid,
+                                casted_args->network_handle->network_config->wifi_sta_config.sta.bssid, nvs_wifi_handle);
+                                NETWORK_erase_net_from_NVS(nvs_order_num, nvs_wifi_handle);
                             }
                             else
                             {
@@ -2071,6 +2246,14 @@ void NETWORK_operation_task(void* network_task_args)
         else if((network_event_bits & HTTP_GOT_WIFI_CREDENTIALS) != 0)
         {
             NETWORK_connect_to_chosen_access_point(casted_args);
+        }
+        else if((network_event_bits & NETWORK_NVS_ERASE_NET) != 0)
+        {
+            NETWORK_WS_req_erase_net_from_NVS(casted_args);
+        }
+        else if((network_event_bits & NETWORK_NVS_SHOW_ALL_NETS) != 0)
+        {
+            NETWORK_WS_req_show_all_nets(casted_args);
         }
         if((network_event_bits & HTTP_START_LOGS_SESSION) != 0)
         {
@@ -2158,8 +2341,10 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_config->amount_of_nvs_stored = 0;
     context->network_handle->network_config->network_events = xEventGroupCreate();
     context->network_handle->server_config->sock_ctx = (char*)malloc(1024);
+    context->network_handle->server_config->sock_ctx_semaphore = xSemaphoreCreateBinary();
+    if(context->network_handle->server_config->sock_ctx_semaphore != NULL)
+        xSemaphoreGive(context->network_handle->server_config->sock_ctx_semaphore);
     context->network_handle->server_config->http_server = NULL;
-    context->network_handle->server_config->if_turning_off = 0;
     context->network_handle->server_config->dns_socket = -1;
     context->network_handle->network_config->wifi_error = -1;
     context->network_handle->network_config->wifi_error_semaphore = xSemaphoreCreateMutex();
@@ -2523,11 +2708,10 @@ void LOGS_task_func(void* args)
             }
             if(casted_args->logs_handle->logs_vars->enabled_ws_client_logs_display == 1)
             {
-                if(xSemaphoreTake(casted_args->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY))
+                if(xSemaphoreTake(casted_args->logs_handle->logs_vars->logs_semaphore, portMAX_DELAY) && xSemaphoreTake(casted_args->network_handle->server_config->sock_ctx_semaphore, 10))
                 {
                     sprintf(casted_args->network_handle->server_config->sock_ctx, "%s", casted_args->logs_handle->logs_vars->ws_cursor);
                     casted_args->logs_handle->logs_vars->ws_cursor = casted_args->logs_handle->logs_vars->logs + strlen(casted_args->logs_handle->logs_vars->logs);
-                    xSemaphoreGive(casted_args->logs_handle->logs_vars->logs_semaphore);
                 }
                 
                 httpd_queue_work(casted_args->network_handle->server_config->http_server, send_logs_to_ws_client, (void*)casted_args);
