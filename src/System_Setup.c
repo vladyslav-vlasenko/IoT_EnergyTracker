@@ -1717,7 +1717,7 @@ void NETWORK_connect_to_NVS_net(ContextManager* context)
     }
     nvs_close(nvs_wifi_handle);
 }
-int NETWORK_found_net_in_NVS_list(ContextManager* context, nvs_handle_t nvs_handle)
+int NETWORK_find_net_in_NVS_list(char* net_ssid, uint8_t* net_bssid, nvs_handle_t nvs_handle)
 {
     nvs_iterator_t nvs_iter = NULL;
     esp_err_t nvs_err = nvs_entry_find_in_handle(nvs_handle, NVS_TYPE_BLOB, &nvs_iter);
@@ -1732,14 +1732,14 @@ int NETWORK_found_net_in_NVS_list(ContextManager* context, nvs_handle_t nvs_hand
             uint8_t bssid[6];
             size_t bssid_size = 6;
             nvs_get_blob(nvs_handle, entry_info.key, bssid, &bssid_size);
-            if(memcmp(context->network_handle->network_config->wifi_sta_config.sta.bssid, bssid, 6) == 0)
+            if(memcmp(net_bssid, bssid, 6) == 0)
             {
                 char ssid_key[16];
                 snprintf(ssid_key, 15, "ssid%d", order_num);
                 char ssid[33];
                 size_t ssid_size = 33;
                 nvs_get_str(nvs_handle, ssid_key, ssid, &ssid_size);
-                if(strcmp((char*)context->network_handle->network_config->wifi_sta_config.sta.ssid, ssid) == 0)
+                if(strcmp(net_ssid, ssid) == 0)
                 {
                     nvs_release_iterator(nvs_iter);
                     return order_num;
@@ -1789,7 +1789,8 @@ void NETWORK_write_network_to_NVS(ContextManager* context)
             ESP_LOGI("NVS_ERROR", "Can't open NVS to write");
             return;
         }
-        int nvs_order_num = NETWORK_found_net_in_NVS_list(context, nvs_wifi_handle);
+        int nvs_order_num = NETWORK_find_net_in_NVS_list((char*)context->network_handle->network_config->wifi_sta_config.sta.ssid, 
+        context->network_handle->network_config->wifi_sta_config.sta.bssid ,nvs_wifi_handle);
         if(nvs_order_num == 0)
         {
             context->network_handle->network_config->amount_of_nvs_stored++;
@@ -1807,6 +1808,37 @@ void NETWORK_write_network_to_NVS(ContextManager* context)
         NETWORK_increase_nvs_counter(context, nvs_wifi_handle, nvs_order_num);
         nvs_close(nvs_wifi_handle);
     }
+}
+
+BaseType_t NETWORK_erase_net_from_NVS(char* ssid, uint8_t* bssid)
+{
+    nvs_handle_t nvs_wifi_handle;
+    esp_err_t nvs_err = nvs_open("WiFi", NVS_READWRITE, &nvs_wifi_handle);
+    if(nvs_err != ESP_OK)
+    {
+        ESP_LOGI("NVS ERROR", "Error occured while opening in Erase func");
+        return pdFALSE;
+    }
+    int nvs_order_num = NETWORK_find_net_in_NVS_list(ssid, bssid, nvs_wifi_handle);
+    if(nvs_order_num != 0)
+    {
+        char bssid_key[16];
+        snprintf(bssid_key, 15, "bssid%d", nvs_order_num);
+        char ssid_key[16];
+        snprintf(ssid_key, 15, "ssid%d", nvs_order_num);
+        char pwd_key[16];
+        snprintf(pwd_key, 15, "pwd%d", nvs_order_num);
+        char cnt_key[16];
+        snprintf(cnt_key, 15, "cnt%d", nvs_order_num);
+        nvs_erase_key(nvs_wifi_handle, bssid_key);
+        nvs_erase_key(nvs_wifi_handle, ssid_key);
+        nvs_erase_key(nvs_wifi_handle, pwd_key);
+        nvs_erase_key(nvs_wifi_handle, cnt_key);
+        nvs_close(nvs_wifi_handle);
+        return pdTRUE;
+    }
+    nvs_close(nvs_wifi_handle);
+    return pdFALSE;
 }
 
 void NETWORK_operation_task(void* network_task_args)
@@ -1880,7 +1912,8 @@ void NETWORK_operation_task(void* network_task_args)
                             }
                             else
                             {
-                                int nvs_order_num = NETWORK_found_net_in_NVS_list(casted_args, nvs_wifi_handle);
+                                int nvs_order_num = NETWORK_find_net_in_NVS_list((char*)casted_args->network_handle->network_config->wifi_sta_config.sta.ssid,
+                                casted_args->network_handle->network_config->wifi_sta_config.sta.bssid, nvs_wifi_handle);
                                 NETWORK_increase_nvs_counter(casted_args, nvs_wifi_handle, nvs_order_num);
                                 nvs_close(nvs_wifi_handle);
                             }
@@ -1971,10 +2004,33 @@ void NETWORK_operation_task(void* network_task_args)
                     casted_args->network_handle->network_config->flags.if_sta_rude_disconnect == 0 &&
                     casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 0)
                 {
-                    casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 1;
-                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
-                    esp_wifi_connect();
-                    logs_post_log(casted_args, LOGS_WIFI_TRY_TO_RECONNECT);
+                    if(xSemaphoreTake(casted_args->network_handle->network_config->wifi_error_semaphore, 10))
+                    {
+                        if(casted_args->network_handle->network_config->wifi_error == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
+                        {
+                            xSemaphoreGive(casted_args->network_handle->network_config->wifi_error_semaphore);
+                            if(casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds == 1)
+                            {
+                                casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds = 0;
+                                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                                NETWORK_erase_net_from_NVS((char*)casted_args->network_handle->network_config->wifi_sta_config.sta.ssid,
+                                casted_args->network_handle->network_config->wifi_sta_config.sta.bssid);
+                            }
+                            else
+                            {
+                                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                            }
+                        }
+                        else
+                        {
+                            xSemaphoreGive(casted_args->network_handle->network_config->wifi_error_semaphore);
+                            casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 1;
+                            xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                            esp_wifi_connect();
+                            logs_post_log(casted_args, LOGS_WIFI_TRY_TO_RECONNECT);
+                        }
+                    }
+                    
                 }
                 else if(casted_args->network_handle->network_config->flags.if_sta_rude_disconnect == 1)
                 {
