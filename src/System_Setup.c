@@ -1717,6 +1717,66 @@ void NETWORK_connect_to_NVS_net(ContextManager* context)
     }
     nvs_close(nvs_wifi_handle);
 }
+int NETWORK_found_net_in_NVS_list(ContextManager* context, nvs_handle_t nvs_handle)
+{
+    nvs_iterator_t nvs_iter = NULL;
+    esp_err_t nvs_err = nvs_entry_find_in_handle(nvs_handle, NVS_TYPE_BLOB, &nvs_iter);
+    while(nvs_err == ESP_OK && nvs_iter != NULL)
+    {
+        nvs_entry_info_t entry_info;
+        nvs_entry_info(nvs_iter, &entry_info);
+        if(strstr(entry_info.key, "bssid") == entry_info.key)
+        {
+            int order_num = 0;
+            sscanf(entry_info.key, "bssid%d", &order_num);
+            uint8_t bssid[6];
+            size_t bssid_size = 6;
+            nvs_get_blob(nvs_handle, entry_info.key, bssid, &bssid_size);
+            if(memcmp(context->network_handle->network_config->wifi_sta_config.sta.bssid, bssid, 6) == 0)
+            {
+                char ssid_key[16];
+                snprintf(ssid_key, 15, "ssid%d", order_num);
+                char ssid[33];
+                size_t ssid_size = 33;
+                nvs_get_str(nvs_handle, ssid_key, ssid, &ssid_size);
+                if(strcmp((char*)context->network_handle->network_config->wifi_sta_config.sta.ssid, ssid) == 0)
+                {
+                    nvs_release_iterator(nvs_iter);
+                    return order_num;
+                }
+            }
+        }
+        nvs_err = nvs_entry_next(&nvs_iter);
+    }
+    if(nvs_iter != NULL)
+        nvs_release_iterator(nvs_iter);
+    return 0;
+}
+
+void NETWORK_increase_nvs_counter(ContextManager* context, nvs_handle_t nvs_handle, int nvs_order_num)
+{
+    char cnt_key[16];
+    snprintf(cnt_key, 15, "cnt%d", nvs_order_num);
+    uint8_t cnt_val;
+    esp_err_t nvs_err = nvs_get_u8(nvs_handle, cnt_key, &cnt_val);
+    if(nvs_err != ESP_OK && nvs_err != ESP_ERR_NVS_NOT_FOUND)
+    {
+        ESP_LOGI("NVS ERROR", "Error in counter");
+        return;
+    }
+    else if(nvs_err == ESP_ERR_NVS_NOT_FOUND)
+        cnt_val = 1;
+    else if(nvs_err == ESP_OK)
+    {
+        if(cnt_val<255)
+            cnt_val++;
+        else
+            cnt_val = 255;
+    }
+        
+    nvs_set_u8(nvs_handle, cnt_key, cnt_val);
+    ESP_LOGI("NVS", "NVS counter of current network : %d", cnt_val);
+}
 
 void NETWORK_write_network_to_NVS(ContextManager* context)
 {
@@ -1729,17 +1789,22 @@ void NETWORK_write_network_to_NVS(ContextManager* context)
             ESP_LOGI("NVS_ERROR", "Can't open NVS to write");
             return;
         }
-        context->network_handle->network_config->amount_of_nvs_stored++;
-        char bssid_key[16];
-        snprintf(bssid_key, 15, "bssid%d", context->network_handle->network_config->amount_of_nvs_stored);
-        nvs_set_blob(nvs_wifi_handle, bssid_key, context->network_handle->network_config->wifi_sta_config.sta.bssid, 6);
-        char ssid_key[16];
-        snprintf(ssid_key, 15, "ssid%d", context->network_handle->network_config->amount_of_nvs_stored);
-        nvs_set_str(nvs_wifi_handle, ssid_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.ssid);
-        char pwd_key[16];
-        snprintf(pwd_key, 15, "pwd%d", context->network_handle->network_config->amount_of_nvs_stored);
-        nvs_set_str(nvs_wifi_handle, pwd_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.password);
-        nvs_commit(nvs_wifi_handle);
+        int nvs_order_num = NETWORK_found_net_in_NVS_list(context, nvs_wifi_handle);
+        if(nvs_order_num == 0)
+        {
+            context->network_handle->network_config->amount_of_nvs_stored++;
+            char bssid_key[16];
+            snprintf(bssid_key, 15, "bssid%d", context->network_handle->network_config->amount_of_nvs_stored);
+            nvs_set_blob(nvs_wifi_handle, bssid_key, context->network_handle->network_config->wifi_sta_config.sta.bssid, 6);
+            char ssid_key[16];
+            snprintf(ssid_key, 15, "ssid%d", context->network_handle->network_config->amount_of_nvs_stored);
+            nvs_set_str(nvs_wifi_handle, ssid_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.ssid);
+            char pwd_key[16];
+            snprintf(pwd_key, 15, "pwd%d", context->network_handle->network_config->amount_of_nvs_stored);
+            nvs_set_str(nvs_wifi_handle, pwd_key, (char*)context->network_handle->network_config->wifi_sta_config.sta.password);
+            nvs_commit(nvs_wifi_handle);
+        }
+        NETWORK_increase_nvs_counter(context, nvs_wifi_handle, nvs_order_num);
         nvs_close(nvs_wifi_handle);
     }
 }
@@ -1807,6 +1872,19 @@ void NETWORK_operation_task(void* network_task_args)
                         {
                             casted_args->network_handle->network_config->flags.if_connecting_via_nvs_creds = 0;
                             xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                            nvs_handle_t nvs_wifi_handle;
+                            esp_err_t nvs_err = nvs_open("WiFi", NVS_READWRITE, &nvs_wifi_handle);
+                            if(nvs_err != ESP_OK)
+                            {
+                                ESP_LOGI("NVS ERROR", "Error happend in NVS in NETWORK_operation_task");
+                            }
+                            else
+                            {
+                                int nvs_order_num = NETWORK_found_net_in_NVS_list(casted_args, nvs_wifi_handle);
+                                NETWORK_increase_nvs_counter(casted_args, nvs_wifi_handle, nvs_order_num);
+                                nvs_close(nvs_wifi_handle);
+                            }
+                            
                         }
                         if(casted_args->network_handle->mqtt_task == NULL)
                             xTaskCreatePinnedToCore(NETWORK_mqtt_task, "NETWORK_mqtt_task", 4096, casted_args, 9, &casted_args->network_handle->mqtt_task, 1);
