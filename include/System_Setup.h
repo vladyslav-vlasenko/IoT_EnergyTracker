@@ -1,4 +1,4 @@
-
+#pragma once
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -17,7 +17,8 @@
 #include "esp_http_server.h"
 #include "lwip/sockets.h"
 #include "driver/gptimer.h"
-
+#include "driver/temperature_sensor.h"
+#include "esp_sleep.h"
 
 #define ADC_FRAME_SIZE 32
 #define ADC_BUFFER_SIZE 3*ADC_FRAME_SIZE
@@ -78,6 +79,11 @@ typedef struct General
     SemaphoreHandle_t led_counter_semaphore;
 } General;
 
+typedef struct TEMPERATURE_control_sys
+{
+    TaskHandle_t temp_control_task;
+} TEMPERATURE_control_sys;
+
 typedef struct ContextManager
 {
     LEDsensor* sensor_handle;
@@ -85,6 +91,7 @@ typedef struct ContextManager
     NETWORK_handle_t* network_handle;
     TIMER_handle_t* timer_handle;
     LOGS_handle_t* logs_handle;
+    TEMPERATURE_control_sys* temp_control_handle;
     General* general;
 } ContextManager;
 
@@ -99,5 +106,7 @@ void context_TIMER_init(ContextManager* context);
 void TIMER_start(ContextManager* context);
 void context_LOGS_init(ContextManager* context);
 void LOGS_start(ContextManager* context);
+void context_TEMPERATURE_control_init(ContextManager* context);
+void TEMPERATURE_control_start(ContextManager* context);
 void UART_transmitter_start_entering(UARTtransmitter_handle_t* uart_transmitter_handle);
 void UART_transmitter_receive(UARTtransmitter_handle_t* uart_transmitter_handle);

@@ -1,5 +1,4 @@
 #include "System_Setup.h"
-
 ContextManager context;
 bool enter_field_work = false;
 
@@ -22,9 +21,10 @@ void app_main(void)
     context_NETWORK_init(&context);
     context_UARTtransmitter_init(&context);
     context_TIMER_init(&context);
+    context_TEMPERATURE_control_init(&context);
     LEDsensor_start(&context);
     NETWORK_start(&context);
     UARTtransmitter_start(&context);
     TIMER_start(&context);
-    
+    TEMPERATURE_control_start(&context);
 }
