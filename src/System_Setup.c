@@ -55,6 +55,8 @@ typedef struct NETWORK_variables
     EventGroupHandle_t network_events;
     SemaphoreHandle_t soft_ap_switch_semaphore; //is taken when Soft AP turns on and will be given when it turns off. Plays role
     // of a tracker for switching on and off Soft AP. Don't deal with actual WiFi Soft AP MODE.
+    SemaphoreHandle_t sta_switch_semaphore; //is taken when STA turns on and will be given when it turns off. Plays role
+    // of a tracker for switching on and off STA. Don't deal with actual WiFi STA MODE.
     SemaphoreHandle_t sta_semaphore; //is taken when STA turns on and will be given when it turns off
     SemaphoreHandle_t ap_semaphore;
     SemaphoreHandle_t wifi_error_semaphore;
@@ -72,10 +74,12 @@ typedef struct NETWORK_variables
             uint8_t if_sta_rude_disconnect : 1;
             uint8_t if_sta_switch_to_other_network : 1;
             uint8_t if_ap_is_on : 1;
+            uint8_t if_sta_is_on : 1;
             uint8_t if_http_server_client_is_connected : 1;
             uint8_t if_connecting_via_nvs_creds : 1;
-            uint8_t if_turning_off_ap : 1;
-            uint8_t if_turning_on_ap : 1;
+            uint8_t if_switching_to_sta : 1;
+            uint8_t if_switching_to_apsta : 1;
+            uint8_t if_switching_to_ap : 1;
         };
     } flags;
 } NETWORK_variables;
@@ -146,8 +150,8 @@ typedef enum network_event_t
     WIFI_CONNECTED = BIT1, 
     WIFI_DISCONNECTED = BIT2,
     WIFI_AP_START = BIT4,
-    WIFI_AP_TURN_OFF = BIT8,
-    WIFI_AP_TURN_ON = BIT9,
+    WIFI_SWITCH_TO_STA_MODE = BIT8,
+    WIFI_SWITCH_TO_APSTA_MODE = BIT9,
     WIFI_SOFT_DISCONNECTION = BIT10,
     WIFI_STA_RECONNECT = BIT11,
     WIFI_STA_STOPPED = BIT18,
@@ -795,7 +799,7 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
             {
                 casted_handler_arg->network_handle->network_config->flags.if_http_server_client_is_connected = 0;
-                if(casted_handler_arg->network_handle->network_config->flags.if_turning_off_ap == 1)
+                if(casted_handler_arg->network_handle->network_config->flags.if_switching_to_sta == 1)
                 {
                     xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_AP_DEAUTH_COMPLETED);
                 }
@@ -854,7 +858,7 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             logs_post_log(casted_handler_arg, LOGS_HTTP_SERVER_STOPPED);
             if(xSemaphoreTake(casted_handler_arg->network_handle->network_config->flags_semaphore, 10))
             {
-                if(casted_handler_arg->network_handle->network_config->flags.if_turning_off_ap == 1)
+                if(casted_handler_arg->network_handle->network_config->flags.if_switching_to_sta == 1)
                 {
                     xSemaphoreGive(casted_handler_arg->network_handle->network_config->flags_semaphore);
                     xTaskNotifyGive(casted_handler_arg->network_handle->network_task);
@@ -1029,8 +1033,8 @@ void mqtt_event_handler_func(void* event_handler_arg, esp_event_base_t event_bas
         if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
         {
             if(casted_args->network_handle->network_config->flags.is_sta_connected == 1 && 
-                casted_args->network_handle->network_config->flags.if_turning_off_ap == 0 &&
-                casted_args->network_handle->network_config->flags.if_turning_on_ap == 0)
+                casted_args->network_handle->network_config->flags.if_switching_to_sta == 0 &&
+                casted_args->network_handle->network_config->flags.if_switching_to_apsta == 0)
             {
                 xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                 ESP_ERROR_CHECK(gptimer_stop(casted_args->timer_handle->convey_timer_vars->mqtt_logs_timer));
@@ -1233,18 +1237,18 @@ void NETWORK_mqtt_task(void* args)
                         heap_caps_free(command_ptr);
                         if(matched_symbs == 2)
                         {
-                            if(strcmp(partition, "ap") == 0)
+                            if(strcmp(partition, "wifimod") == 0)
                             {
-                                if(strcmp(assignment, "off") == 0)
+                                if(strcmp(assignment, "sta") == 0)
                                 {
                                     casted_args->network_handle->network_mqtt_vars->mqtt_flags.mqtt_received_command = 1;
                                     
-                                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_AP_TURN_OFF);
+                                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_SWITCH_TO_STA_MODE);
                                 }
-                                else if(strcmp(assignment, "on") == 0)
+                                else if(strcmp(assignment, "apsta") == 0)
                                 {
                                     casted_args->network_handle->network_mqtt_vars->mqtt_flags.mqtt_received_command = 1;
-                                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_AP_TURN_ON);
+                                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_SWITCH_TO_APSTA_MODE);
                                 }
                             }
                         }
@@ -1911,7 +1915,7 @@ void NETWORK_launch_http_server(ContextManager* context)
     }
 }
 
-void NETWORK_ap_turn_on(ContextManager* context)
+void NETWORK_switch_to_APSTA_mode(ContextManager* context)
 {
     if(xSemaphoreTake(context->network_handle->network_config->soft_ap_switch_semaphore, 0))
     {
@@ -1920,7 +1924,7 @@ void NETWORK_ap_turn_on(ContextManager* context)
             if(context->network_handle->network_config->flags.if_ap_is_on == 0)
             {
                 context->network_handle->network_config->flags.if_sta_restarting = 1;
-                context->network_handle->network_config->flags.if_turning_on_ap = 1;
+                context->network_handle->network_config->flags.if_switching_to_apsta = 1;
                 xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
                 mqtt_stop(context);
                 vTaskSuspend(context->network_handle->mqtt_task);
@@ -1971,7 +1975,7 @@ void NETWORK_ap_turn_on(ContextManager* context)
 
 }
 
-void NETWORK_ap_turn_off(ContextManager* context)
+void NETWORK_switch_to_STA_mode(ContextManager* context)
 {
     if(xSemaphoreTake(context->network_handle->network_config->soft_ap_switch_semaphore, 0) == pdFALSE)
     {
@@ -1980,7 +1984,7 @@ void NETWORK_ap_turn_off(ContextManager* context)
             if(context->network_handle->network_config->flags.if_ap_is_on == 1)
             {
                 context->network_handle->network_config->flags.if_sta_restarting = 1;
-                context->network_handle->network_config->flags.if_turning_off_ap = 1;
+                context->network_handle->network_config->flags.if_switching_to_sta = 1;
                 xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
                 if(context->network_handle->server_config->http_server != NULL)
                 {
@@ -2067,7 +2071,11 @@ void NETWORK_ap_turn_off(ContextManager* context)
         ESP_LOGI("MESSAGE", "Soft AP is already off");
     } 
 }
-        
+
+void NETWORK_switch_to_AP_mode(ContextManager* context)
+{
+
+}
 
 void NETWORK_connect_to_NVS_net(ContextManager* context)
 {
@@ -2378,7 +2386,7 @@ void NETWORK_operation_task(void* network_task_args)
     {
         network_event_bits = xEventGroupWaitBits(casted_args->network_handle->network_config->network_events, 
             WIFI_CONNECTED|WIFI_DISCONNECTED|WIFI_STA_STARTED|HTTP_ASK_TO_SCAN_NETWORK|HTTP_GOT_WIFI_CREDENTIALS|
-            WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_AP_TURN_OFF|WIFI_AP_TURN_ON|WIFI_SOFT_DISCONNECTION|
+            WIFI_AP_START|HTTP_START_LOGS_SESSION|WIFI_SWITCH_TO_STA_MODE|WIFI_SWITCH_TO_APSTA_MODE|WIFI_SOFT_DISCONNECTION|
             WIFI_STA_RECONNECT|HTTP_NETWORK_GET_STATE|NETWORK_NVS_ERASE_NET|NETWORK_NVS_SHOW_ALL_NETS|WIFI_STA_STOPPED|
             WIFI_AP_DEAUTH_COMPLETED|WIFI_AP_STOPPED|WIFI_SWITCH_MODE_AND_START, pdTRUE, pdFALSE, portMAX_DELAY);
 
@@ -2399,8 +2407,8 @@ void NETWORK_operation_task(void* network_task_args)
             if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, portMAX_DELAY))
             {
                 
-                if(casted_args->network_handle->network_config->flags.if_turning_off_ap == 1 || 
-                    casted_args->network_handle->network_config->flags.if_turning_on_ap == 1)
+                if(casted_args->network_handle->network_config->flags.if_switching_to_sta == 1 || 
+                    casted_args->network_handle->network_config->flags.if_switching_to_apsta == 1)
                 {
                     
                     if(xSemaphoreTake(casted_args->network_handle->network_config->sta_semaphore, 0) == pdFALSE)
@@ -2427,7 +2435,7 @@ void NETWORK_operation_task(void* network_task_args)
                     num_connection_retries = 0;
                     gptimer_stop(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
                     gptimer_set_raw_count(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer, 0);
-                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_AP_TURN_OFF);
+                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_SWITCH_TO_STA_MODE);
                 }
                 else
                     xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
@@ -2596,7 +2604,7 @@ void NETWORK_operation_task(void* network_task_args)
                     gptimer_stop(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
                     gptimer_set_raw_count(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer, 0);
                     gptimer_start(casted_args->timer_handle->convey_timer_vars->wifi_reconnect_timer);
-                    NETWORK_ap_turn_on(casted_args); 
+                    NETWORK_switch_to_APSTA_mode(casted_args); 
                 }
                 else if(casted_args->network_handle->network_config->flags.if_sta_switch_to_other_network == 1)
                 {
@@ -2619,7 +2627,7 @@ void NETWORK_operation_task(void* network_task_args)
             
             if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, portMAX_DELAY))
             {
-                if(casted_args->network_handle->network_config->flags.if_turning_off_ap == 1)
+                if(casted_args->network_handle->network_config->flags.if_switching_to_sta == 1)
                 {
                     if(xSemaphoreTake(casted_args->network_handle->network_config->ap_semaphore, 0) == pdFALSE)
                         xSemaphoreGive(casted_args->network_handle->network_config->ap_semaphore);
@@ -2631,13 +2639,13 @@ void NETWORK_operation_task(void* network_task_args)
                 xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
             }
         }
-        if((network_event_bits & WIFI_AP_TURN_OFF) != 0)
+        if((network_event_bits & WIFI_SWITCH_TO_STA_MODE) != 0)
         {
-            NETWORK_ap_turn_off(casted_args);
+            NETWORK_switch_to_STA_mode(casted_args);
         }
-        if((network_event_bits & WIFI_AP_TURN_ON) != 0)
+        if((network_event_bits & WIFI_SWITCH_TO_APSTA_MODE) != 0)
         {
-            NETWORK_ap_turn_on(casted_args);
+            NETWORK_switch_to_APSTA_mode(casted_args);
         }
         if((network_event_bits & WIFI_AP_DEAUTH_COMPLETED) != 0)
             esp_wifi_stop();
@@ -2675,22 +2683,22 @@ void NETWORK_operation_task(void* network_task_args)
             {
                 if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
                 {
-                    if(casted_args->network_handle->network_config->flags.if_turning_on_ap == 1 || 
+                    if(casted_args->network_handle->network_config->flags.if_switching_to_apsta == 1 || 
                         xSemaphoreTake(casted_args->network_handle->network_config->ap_semaphore, portMAX_DELAY))
                     {
                         
-                        if(casted_args->network_handle->network_config->flags.if_turning_on_ap == 1)
+                        if(casted_args->network_handle->network_config->flags.if_switching_to_apsta == 1)
                         {
-                            casted_args->network_handle->network_config->flags.if_turning_on_ap = 0;
+                            casted_args->network_handle->network_config->flags.if_switching_to_apsta = 0;
                             xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                             esp_wifi_set_mode(WIFI_MODE_APSTA);
                             esp_wifi_set_config(WIFI_IF_STA, &casted_args->network_handle->network_config->wifi_sta_config);
                             esp_wifi_set_config(WIFI_IF_AP, &casted_args->network_handle->network_config->wifi_ap_config);
                             esp_wifi_start();
                         }
-                        else if(casted_args->network_handle->network_config->flags.if_turning_off_ap == 1)
+                        else if(casted_args->network_handle->network_config->flags.if_switching_to_sta == 1)
                         {
-                            casted_args->network_handle->network_config->flags.if_turning_off_ap = 0;
+                            casted_args->network_handle->network_config->flags.if_switching_to_sta = 0;
                             xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                             esp_wifi_set_mode(WIFI_MODE_STA);
                             esp_wifi_set_config(WIFI_MODE_STA, &casted_args->network_handle->network_config->wifi_sta_config);
@@ -2789,7 +2797,6 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_config->flags_semaphore = xSemaphoreCreateBinary();
     if(context->network_handle->network_config->flags_semaphore != NULL)
         xSemaphoreGive(context->network_handle->network_config->flags_semaphore);
-    context->network_handle->network_config->soft_ap_switch_semaphore = xSemaphoreCreateBinary();
     memset(&context->network_handle->network_config->flags, 0, sizeof(context->network_handle->network_config->flags));
     memset(&context->network_handle->network_mqtt_vars->mqtt_flags, 0, sizeof(context->network_handle->network_mqtt_vars->mqtt_flags));
     context->network_handle->network_mqtt_vars->text_buffer[0] = '\0';
@@ -2799,6 +2806,8 @@ void context_NETWORK_init(ContextManager* context)
     context->network_handle->network_mqtt_vars->mqtt_flags_semaphore = xSemaphoreCreateMutex();
     context->network_handle->mqtt_task = NULL;
     context->network_handle->dns_task = NULL;
+    context->network_handle->network_config->soft_ap_switch_semaphore = xSemaphoreCreateBinary();
+    context->network_handle->network_config->sta_switch_semaphore = xSemaphoreCreateBinary();
     context->network_handle->network_config->ap_semaphore = xSemaphoreCreateBinary();
     context->network_handle->network_config->sta_semaphore = xSemaphoreCreateBinary();
 
