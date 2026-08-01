@@ -2569,17 +2569,12 @@ void NETWORK_switch_to_NULL_mode(ContextManager* context)
             context->network_handle->network_config->flags.if_switching_allowed = 0;
             context->network_handle->network_config->flags.if_in_steady_state = 0;
             context->network_handle->network_config->flags.if_save_network_settings_for_switching = context->network_handle->network_config->flags.is_sta_connected;
-            /*if(context->network_handle->network_config->flags.if_sta_reconnecting1 == 1)
-                context->network_handle->network_config->flags.if_switching_to_apsta = 1;
-            else
-            {*/
             context->network_handle->network_config->flags.if_switching_to_null = 1;
             if(context->network_handle->network_config->flags.if_sta_reconnecting == 1)
             {
                 xTimerReset(context->timer_handle->timer_vars->wifi_reconnect_timer, 0);
             }
-            //}
-                
+             
             if(context->network_handle->network_config->flags.if_server_is_on != 0 || 
                 context->network_handle->network_config->flags.if_sta_is_on != 0)
             {
@@ -3320,6 +3315,8 @@ void NETWORK_interface_operation_task(void* network_task_args)
                                 //casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 1;
                                 casted_args->network_handle->network_config->flags.if_sta_reconnecting = 1;
                                 xTimerReset(casted_args->timer_handle->timer_vars->wifi_reconnect_timer, 0);
+                                if(casted_args->network_handle->network_config->flags.if_in_sta == 1 && casted_args->network_handle->network_config->flags.if_in_ap == 0)
+                                    xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_SWITCH_TO_NULL_MODE);
                                 xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                             }
                         }
@@ -3362,7 +3359,8 @@ void NETWORK_interface_operation_task(void* network_task_args)
                 {
                     xTimerStop(casted_args->timer_handle->timer_vars->wifi_reconnect_timer, 0);
                     casted_args->network_handle->network_config->flags.if_sta_reconnecting = 0;
-                    if(casted_args->network_handle->network_config->flags.if_in_ap == 1 && casted_args->network_handle->network_config->flags.if_in_sta == 1)
+                    if(casted_args->network_handle->network_config->flags.if_in_ap == 1 && casted_args->network_handle->network_config->flags.if_in_sta == 1 && 
+                        casted_args->network_handle->network_config->flags.if_http_server_client_is_connected == 0)
                         xTimerReset(casted_args->timer_handle->timer_vars->wifi_ap_switch_off_timer, 0);
                     xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                     
@@ -3441,11 +3439,6 @@ void NETWORK_interface_operation_task(void* network_task_args)
         }
         if((network_notification_bits & WIFI_SOFT_DISCONNECTION) != 0)
         {
-            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
-            {
-                casted_args->network_handle->network_config->flags.if_sta_soft_disconnect = 1;
-                xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
-            }
             if(xSemaphoreTake(casted_args->network_handle->network_mqtt_vars->mqtt_flags_semaphore, 10))
             {
                 if(casted_args->network_handle->network_mqtt_vars->mqtt_flags.mqtt_started == 1)
@@ -3453,14 +3446,28 @@ void NETWORK_interface_operation_task(void* network_task_args)
                     xSemaphoreGive(casted_args->network_handle->network_mqtt_vars->mqtt_flags_semaphore);
                     mqtt_stop(casted_args);
                     vTaskSuspend(casted_args->network_handle->mqtt_task);
-                    esp_wifi_disconnect();
                 }
                 else
                 {
                     xSemaphoreGive(casted_args->network_handle->network_mqtt_vars->mqtt_flags_semaphore);
-                    esp_wifi_disconnect();
                 }
                     
+            }
+            if(xSemaphoreTake(casted_args->network_handle->network_config->flags_semaphore, 10))
+            {
+                casted_args->network_handle->network_config->flags.if_sta_soft_disconnect = 1;
+                if(casted_args->network_handle->network_config->flags.is_sta_connected == 1)
+                {
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    esp_wifi_disconnect();
+                }
+                else if(casted_args->network_handle->network_config->flags.if_sta_reconnecting == 1)
+                {
+                    casted_args->network_handle->network_config->flags.if_sta_reconnecting = 0;
+                    xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
+                    xTimerStop(casted_args->timer_handle->timer_vars->wifi_reconnect_timer, 0);
+                }
+                
             }
             
             
@@ -3489,6 +3496,8 @@ void NETWORK_interface_operation_task(void* network_task_args)
                         //casted_args->network_handle->network_config->flags.if_sta_rude_disconnect = 1;
                         casted_args->network_handle->network_config->flags.if_sta_reconnecting = 1;
                         xTimerReset(casted_args->timer_handle->timer_vars->wifi_reconnect_timer, 0);
+                        if(casted_args->network_handle->network_config->flags.if_in_sta == 1 && casted_args->network_handle->network_config->flags.if_in_ap == 0)
+                            xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_SWITCH_TO_NULL_MODE);
                         xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                     }
                 }
@@ -3537,7 +3546,8 @@ void NETWORK_interface_operation_task(void* network_task_args)
                         {
                             xSemaphoreGive(casted_args->network_handle->wifi_sta_config->wifi_error_semaphore);
                             //casted_args->network_handle->network_config->flags.if_sta_reconnecting = 1;
-                            if(casted_args->network_handle->network_config->flags.if_in_ap == 1 && casted_args->network_handle->network_config->flags.if_in_sta == 1)
+                            if(casted_args->network_handle->network_config->flags.if_in_ap == 1 && casted_args->network_handle->network_config->flags.if_in_sta == 1 && 
+                                casted_args->network_handle->network_config->flags.if_http_server_client_is_connected == 0)
                                 xTimerStop(casted_args->timer_handle->timer_vars->wifi_ap_switch_off_timer, 0);
                             xSemaphoreGive(casted_args->network_handle->network_config->flags_semaphore);
                             xEventGroupSetBits(casted_args->network_handle->network_config->network_events, WIFI_STA_TRY_CONNECT_TO_AP);
