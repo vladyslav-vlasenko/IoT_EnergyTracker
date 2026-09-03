@@ -35,9 +35,10 @@
 #define MAX_LOG_BUFFER_SIZE 800
 #define MQTT_QOS 1
 #define CONVEY_TIMER_DISPLAY_DATA BIT0
-#define WIFI_CONNECT_SIGNAL_THERSHOLD -78
-#define WIFI_SIGNAL_THERSHOLD -80
+#define WIFI_CONNECT_SIGNAL_THERSHOLD -88
+#define WIFI_SIGNAL_THERSHOLD -90
 #define WIFI_REASON_LOW_RSSI_DURING_CONNECT 240
+#define WIFI_REASON_CONNECTING_TO_OTHER_AP -2
 #define SWITCH_AP_BUTTON_PIN GPIO_NUM_18
 #define NETSTATE_BUTTON_PIN GPIO_NUM_19
 #define STA_CONNECTED_LED_PIN GPIO_NUM_5
@@ -58,6 +59,7 @@ typedef struct NETWORK_handle_t
     struct NETWORK_mqtt_variables* network_mqtt_vars;
     TaskHandle_t network_interface_operation_task;
     TaskHandle_t server_operation_task;
+    TaskHandle_t switching_modes_task;
     TaskHandle_t mqtt_task;
     TaskHandle_t dns_task;
 } NETWORK_handle_t;
