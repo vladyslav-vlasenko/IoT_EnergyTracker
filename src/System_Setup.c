@@ -14,7 +14,7 @@ const char* mqtt_logs_topic = "BuildingPulse_logs";
 const char* mqtt_manage_recv_topic = "BuildingPulse_manage_recv";
 const char* mqtt_manage_send_topic = "BuildingPulse_manage_send";
 bool if_time_syncronized = false;
-
+esp_ip4_addr_t current_ap_ip = {0};
 
 typedef struct TIMER_variables
 {
@@ -909,6 +909,7 @@ void wifi_check_handler(void* event_handler_arg, esp_event_base_t event_base, in
             esp_netif_ip_info_t ip_info;
             esp_netif_get_ip_info(casted_handler_arg->network_handle->network_config->wifi_ap_if, &ip_info);
             casted_handler_arg->network_handle->server_config->host_ip_addr = ip_info.ip;
+            current_ap_ip = ip_info.ip;
             setup_dns_socket(casted_handler_arg);
             xEventGroupSetBits(casted_handler_arg->network_handle->network_config->network_events, WIFI_AP_START);
             logs_post_log(casted_handler_arg, LOGS_WIFI_ACCESS_POINT_LAUNCHED);
@@ -1927,11 +1928,11 @@ void NETWORK_connect_to_chosen_access_point(ContextManager* context)
 }
 
 //tampered function for freeing session context data
-void open_session_func(httpd_handle_t hd, int sockfd)
+/*esp_err_t open_session_func(httpd_handle_t hd, int sockfd)
 {
     size_t sockfds_num;
     httpd_get_client_list(hd, &sockfds_num, NULL);
-    if(sockfds_num > 1)
+    if(sockfds_num > 7)
     {
         int sockfds[20];
         size_t max_allowed = 20;
@@ -1942,8 +1943,8 @@ void open_session_func(httpd_handle_t hd, int sockfd)
                 httpd_sess_trigger_close(hd, sockfds[i]);
         }
     }
-    
-}
+    return ESP_OK;
+}*/
 
 void free_ctx(void* ctx)
 {}
@@ -2042,7 +2043,7 @@ esp_err_t connection_uri_handler(httpd_req_t* recv)
         ESP_LOGI("MESSAGE", "CONNECTION handshake went well");
         return ESP_OK;
     }
-    httpd_ws_frame_t ws_packet;
+    httpd_ws_frame_t ws_packet = {0};
     memset(&ws_packet, 0, sizeof(httpd_ws_frame_t));
     esp_err_t receive_err = httpd_ws_recv_frame(recv, &ws_packet, 0);
     if(receive_err != ESP_OK)
@@ -2086,7 +2087,7 @@ void send_network_scan(void* args)
             httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd);
             if(client_info == HTTPD_WS_CLIENT_WEBSOCKET && acquired_message.text != NULL)
             {
-                httpd_ws_frame_t cnct_ws_packet;
+                httpd_ws_frame_t cnct_ws_packet = {0};
                 cnct_ws_packet.type = HTTPD_WS_TYPE_TEXT;
                 cnct_ws_packet.payload = (uint8_t*)acquired_message.text;
                 cnct_ws_packet.len = strlen(acquired_message.text);
@@ -2109,7 +2110,7 @@ void reply_network_connection(void* args)
         httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(casted_args->server_config->http_server, casted_args->server_config->cnct_sess_sockfd);
         if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
         {
-            httpd_ws_frame_t reply_packet;
+            httpd_ws_frame_t reply_packet = {0};
             reply_packet.type = HTTPD_WS_TYPE_TEXT;
             if(xSemaphoreTake(casted_args->network_config->flags_semaphore, 10))
             {
@@ -2188,7 +2189,7 @@ void http_server_send_network_state(void* args)
         {
             char reply_buffer[256];
             get_state(casted_args, reply_buffer, sizeof(reply_buffer));
-            httpd_ws_frame_t ws_packet;
+            httpd_ws_frame_t ws_packet = {0};
             ws_packet.type = HTTPD_WS_TYPE_TEXT;
             int packet_size = strlen(reply_buffer);
             ws_packet.len = packet_size;
@@ -2216,7 +2217,7 @@ void http_server_send_nvs_erase_reply(void* args)
     httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, context->network_handle->server_config->cnct_sess_sockfd);
     if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
     {
-        httpd_ws_frame_t ws_packet;
+        httpd_ws_frame_t ws_packet = {0};
         ws_packet.type = HTTPD_WS_TYPE_TEXT;
         char answer[40];
         if(if_erased == pdTRUE)
@@ -2241,7 +2242,7 @@ void http_server_send_nvs_all_nets_reply(void* args)
             httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, context->network_handle->server_config->cnct_sess_sockfd);
             if(client_info == HTTPD_WS_CLIENT_WEBSOCKET && acquired_message.text != NULL)
             {
-                httpd_ws_frame_t ws_packet;
+                httpd_ws_frame_t ws_packet = {0};
                 ws_packet.type = HTTPD_WS_TYPE_TEXT;
                 if(context->network_handle->wifi_sta_config->amount_of_nvs_stored == 0)
                 {
@@ -2278,7 +2279,7 @@ esp_err_t logs_display_uri_handler(httpd_req_t* recv)
         ESP_LOGI("MESSAGE", "LOGS handshake went well");
         return ESP_OK;
     }
-    httpd_ws_frame_t ws_packet;
+    httpd_ws_frame_t ws_packet = {0};
     memset(&ws_packet, 0, sizeof(httpd_ws_frame_t));
     esp_err_t recv_packet = httpd_ws_recv_frame(recv, &ws_packet, 0);
     if(recv_packet != ESP_OK)
@@ -2338,7 +2339,7 @@ void send_logs_to_ws_client(void* args)
     httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(casted_args->network_handle->server_config->http_server, casted_args->network_handle->server_config->logs_sess_sockfd);
     if(client_info == HTTPD_WS_CLIENT_WEBSOCKET && *buffer != '\0')
     {
-        httpd_ws_frame_t ws_packet;
+        httpd_ws_frame_t ws_packet = {0};
         memset((void*)&ws_packet, 0, sizeof(httpd_ws_frame_t));
         ws_packet.type = HTTPD_WS_TYPE_TEXT;
         ws_packet.len = strlen(buffer);
@@ -2391,7 +2392,7 @@ void ws_send_closing_frame_when_switching_mode(void* args)
     if(client_info == HTTPD_WS_CLIENT_WEBSOCKET)
     {
         ESP_LOGI("CLOSING HTTP SERVER", "MESSAGE IS SENT" );
-        httpd_ws_frame_t ws_packet;
+        httpd_ws_frame_t ws_packet = {0};
         ws_packet.len = strlen(casted_args->stop_payload);
         ws_packet.type = HTTPD_WS_TYPE_TEXT;
         ws_packet.payload = (uint8_t*)casted_args->stop_payload;
@@ -2410,7 +2411,9 @@ esp_err_t http_server_error_handler(httpd_req_t *req, httpd_err_code_t error)
         if(amount_clients < 2 || strcmp(req->uri, "/redirect") == 0 || strcmp(req->uri, "/") == 0)
         {
             httpd_resp_set_status(req, "302 Found");
-            httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/index.html");
+            char link[60];
+            snprintf(link, sizeof(link)-1, "http://" IPSTR "/index.html", IP2STR(&current_ap_ip));
+            httpd_resp_set_hdr(req, "Location", link);
             httpd_resp_send(req, NULL, 0);
         }
         else
@@ -2426,7 +2429,19 @@ esp_err_t http_server_error_handler(httpd_req_t *req, httpd_err_code_t error)
 esp_err_t msft_connecttest_uri_handler(httpd_req_t* recv)
 {
     httpd_resp_set_status(recv, "302 Found");
-    httpd_resp_set_hdr(recv, "Location", "http://192.168.4.1/index.html");
+    char link[60];
+    snprintf(link, sizeof(link)-1, "http://" IPSTR "/index.html", IP2STR(&current_ap_ip));
+    httpd_resp_set_hdr(recv, "Location", link);
+    httpd_resp_send(recv, NULL, 0);
+    return ESP_OK;
+}
+
+esp_err_t generate_204_uri_handler(httpd_req_t* recv)
+{
+    httpd_resp_set_status(recv, "302 Found");
+    char link[60];
+    snprintf(link, sizeof(link)-1, "http://" IPSTR "/index.html", IP2STR(&current_ap_ip));
+    httpd_resp_set_hdr(recv, "Location", link);
     httpd_resp_send(recv, NULL, 0);
     return ESP_OK;
 }
@@ -2440,6 +2455,9 @@ void NETWORK_launch_http_server(ContextManager* context)
         httpd_config_t http_server_config = HTTPD_DEFAULT_CONFIG();
         http_server_config.close_fn = session_close_handler;
         http_server_config.core_id = 1;
+        http_server_config.max_open_sockets = 9;
+        http_server_config.max_uri_handlers = 9;
+        http_server_config.lru_purge_enable = true;
         httpd_start(&context->network_handle->server_config->http_server, &http_server_config);
         httpd_uri_t index_uri = 
         {
@@ -2455,6 +2473,34 @@ void NETWORK_launch_http_server(ContextManager* context)
             .user_ctx = NULL,
             .handler = msft_connecttest_uri_handler
         };
+        httpd_uri_t generate_204_uri = 
+        {
+            .method = HTTP_GET,
+            .uri = "/generate_204",
+            .user_ctx = NULL,
+            .handler = generate_204_uri_handler
+        };
+        httpd_uri_t slash_uri =
+        {
+            .method = HTTP_GET,
+            .uri = "/",
+            .user_ctx = NULL,
+            .handler = generate_204_uri_handler
+        };
+        httpd_uri_t favicon_uri =
+        {
+            .method = HTTP_GET,
+            .uri = "/favicon.ico",
+            .user_ctx = NULL,
+            .handler = generate_204_uri_handler
+        };
+        httpd_uri_t gen_204_uri = 
+        {
+            .method = HTTP_GET,
+            .uri = "/gen_204",
+            .user_ctx = NULL,
+            .handler = generate_204_uri_handler
+        };
         httpd_uri_t connection_uri = 
         {
             .method = HTTP_GET,
@@ -2462,6 +2508,7 @@ void NETWORK_launch_http_server(ContextManager* context)
             .user_ctx = (void*)context,
             .handler = connection_uri_handler,
             .is_websocket = true
+            
         };
         httpd_uri_t logs_display_uri = 
         {
@@ -2477,7 +2524,10 @@ void NETWORK_launch_http_server(ContextManager* context)
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &msft_connecttest_uri);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &connection_uri);
         httpd_register_uri_handler(context->network_handle->server_config->http_server, &logs_display_uri);
-
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &generate_204_uri);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &gen_204_uri);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &slash_uri);
+        httpd_register_uri_handler(context->network_handle->server_config->http_server, &favicon_uri);
         httpd_register_err_handler(context->network_handle->server_config->http_server, HTTPD_404_NOT_FOUND, http_server_error_handler);
     }
 }
@@ -3523,7 +3573,7 @@ void ws_send_message_via_sock_ctx(void* args)
             httpd_ws_client_info_t client_info = httpd_ws_get_fd_info(context->network_handle->server_config->http_server, context->network_handle->server_config->cnct_sess_sockfd);
             if(client_info == HTTPD_WS_CLIENT_WEBSOCKET && acquired_message.text != NULL)
             {
-                httpd_ws_frame_t ws_packet;
+                httpd_ws_frame_t ws_packet = {0};
                 ws_packet.type = HTTPD_WS_TYPE_TEXT;
                 ws_packet.len = strlen(acquired_message.text);
                 ws_packet.payload = (uint8_t*)acquired_message.text;
@@ -4524,6 +4574,22 @@ void NETWORK_switching_modes_task(void* switching_task_args)
 
 }
 
+bool NETWORK_DNS_check_if_AAAA_request(char* query, int packet_len)
+{
+    if(packet_len < 16) return false;
+    int pos = 12;
+    bool done = false;
+    while (pos < packet_len && !done)
+    {
+        if (query[pos] == 0)                { pos++; done = true; }
+        else if ((query[pos] & 0xC0) == 0xC0) { pos += 2; done = true; }
+        else                                 pos += (uint8_t)query[pos] + 1;
+    }
+    if (!done || pos + 2 > packet_len) return false;
+    uint16_t QTYPE = ((uint8_t)query[pos] << 8) | (uint8_t)query[pos + 1];
+    return (QTYPE == 28);
+}
+
 void NETWORK_DNS_task(void* network_task_args)
 {
     ContextManager* context = (ContextManager*)network_task_args;
@@ -4539,43 +4605,65 @@ void NETWORK_DNS_task(void* network_task_args)
         }
         else if(packet_len>0)
         {
-            buffer[2] = 0x81;
-            buffer[3] = 0x80;
-            buffer[6] = 0x00;
-            buffer[7] = 0x01;
-            char* cursor = buffer + 12;
-            while(*cursor != 0x00)
+            if(NETWORK_DNS_check_if_AAAA_request(buffer, packet_len) == false)
             {
+                buffer[2] = 0x81;
+                buffer[3] = 0x80;
+                buffer[6]  = 0x00;
+                buffer[7]  = 0x01;  // ANCOUNT = 1
+                buffer[8]  = 0x00;
+                buffer[9]  = 0x00;  // NSCOUNT = 0
+                buffer[10] = 0x00;
+                buffer[11] = 0x00;  // ARCOUNT = 0  ← важно!
+                char* cursor = buffer + 12;
+                while(*cursor != 0x00)
+                {
+                    cursor++;
+                }
                 cursor++;
+                cursor += 4;
+                *cursor = 0xC0;
+                cursor++;
+                *cursor = 0x0C;
+                cursor++;
+                *cursor = 0x00;
+                cursor++;
+                *cursor = 0x01;
+                cursor++;
+                *cursor = 0x00; cursor++;
+                *cursor = 0x01; cursor++;
+                *cursor = 0x00;
+                cursor++;
+                *cursor = 0x00;
+                cursor++;
+                *cursor = 0x00;
+                cursor++;
+                *cursor = 0x3C;
+                cursor++;
+                *cursor = 0x00;
+                cursor++;
+                *cursor = 0x04;
+                cursor++;
+                memcpy(cursor, &context->network_handle->server_config->host_ip_addr.addr, sizeof(uint32_t));
+                cursor += 4;
+                size_t packet_size = cursor-buffer;
+                sendto(context->network_handle->server_config->dns_socket, buffer, packet_size, 0, (struct sockaddr*)&from, from_size);
             }
-            cursor++;
-            cursor += 4;
-            *cursor = 0xC0;
-            cursor++;
-            *cursor = 0x0C;
-            cursor++;
-            *cursor = 0x00;
-            cursor++;
-            *cursor = 0x01;
-            cursor++;
-            *cursor = 0x00; cursor++;
-            *cursor = 0x01; cursor++;
-            *cursor = 0x00;
-            cursor++;
-            *cursor = 0x00;
-            cursor++;
-            *cursor = 0x00;
-            cursor++;
-            *cursor = 0x3C;
-            cursor++;
-            *cursor = 0x00;
-            cursor++;
-            *cursor = 0x04;
-            cursor++;
-            memcpy(cursor, &context->network_handle->server_config->host_ip_addr.addr, sizeof(uint32_t));
-            cursor += 4;
-            size_t packet_size = cursor-buffer;
-            sendto(context->network_handle->server_config->dns_socket, buffer, packet_size, 0, (struct sockaddr*)&from, from_size);
+            else
+            {
+                buffer[2] = (buffer[2] & 0x01) | 0x80;
+
+                buffer[3] = 0x80;
+
+                buffer[6]  = 0x00;
+                buffer[7]  = 0x00;
+                buffer[8]  = 0x00;
+                buffer[9]  = 0x00;
+                buffer[10] = 0x00;
+                buffer[11] = 0x00;
+                sendto(context->network_handle->server_config->dns_socket, buffer, packet_len, 0, (struct sockaddr*)&from, from_size);
+            }
+            
         }
         
     }
